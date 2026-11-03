@@ -19,7 +19,7 @@ from database import (
     User, Session, get_user_stats as db_user_stats, delete_user,
     get_pricing, update_pricing_tier, calculate_final_price
 )
-from monitoring import get_oracle_stats, get_ihor_stats, get_network_stats, get_email_usage
+from monitoring import get_ovh_stats, get_ihor_stats, get_network_stats, get_email_usage
 from rollypay_integration import create_payment, poll_payment_until_final
 from functions import (
     create_awg_profile, delete_client_by_id, delete_client_by_name,
@@ -1011,7 +1011,7 @@ async def network_stats(callback: CallbackQuery):
 
     text = (
         "📊 **Статистика использования сети**\n\n"
-        f"{server_block('🇳🇱 **NL**', stats['oracle'])}\n\n"
+        f"{server_block('🇫🇷 **FR**', stats['ovh'])}\n\n"
         f"{server_block('🇷🇺 **RU**', stats['ihor'])}\n\n"
         f"{server_block('∑ **Оба сервера**', stats['total'])}\n\n"
         "_Накопленный трафик — с момента последней загрузки каждого VPS._"
@@ -1125,6 +1125,8 @@ async def back_to_menu(callback: CallbackQuery, bot: Bot):
         await show_menu(bot, callback.from_user.id, callback.message.message_id)
 
 def setup_handlers(dp: Dispatcher):
+    from shared_account import router as shared_router
+    dp.include_router(shared_router)
     dp.include_router(router)
     logger.info("✅ Handlers setup completed")
 
@@ -1142,16 +1144,16 @@ async def admin_server_monitoring(callback: CallbackQuery):
     """Мониторинг обоих серверов: CPU, RAM, Swap, диск"""
     await callback.answer("⏳ Собираем данные с обоих серверов...")
 
-    nl_stats = await get_oracle_stats()
+    fr_stats = await get_ovh_stats()
     ru_stats = await get_ihor_stats()
 
     text = (
         "🖥️ **Мониторинг серверов**\n\n"
-        "🇳🇱 **NL**\n"
-        f"CPU: `{nl_stats['cpu']}`\n"
-        f"RAM: `{nl_stats['ram']}`\n"
-        f"Swap: `{nl_stats['swap']}`\n"
-        f"Диск: `{nl_stats['disk']}`\n\n"
+        "🇫🇷 **FR**\n"
+        f"CPU: `{fr_stats['cpu']}`\n"
+        f"RAM: `{fr_stats['ram']}`\n"
+        f"Swap: `{fr_stats['swap']}`\n"
+        f"Диск: `{fr_stats['disk']}`\n\n"
         "🇷🇺 **RU**\n"
         f"CPU: `{ru_stats['cpu']}`\n"
         f"RAM: `{ru_stats['ram']}`\n"
