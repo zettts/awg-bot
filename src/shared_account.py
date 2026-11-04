@@ -54,9 +54,12 @@ def keyboard(account=None):
         if len(account.get("devices", [])) < account.get("deviceLimit", 5):
             kb.button(text="➕ Добавить подключение", callback_data="shared:add")
         kb.button(text="🔄 Обновить", callback_data="shared:menu")
-        kb.button(text="💳 Оплатить / продлить", url=SITE + "/account/")
+        kb.button(text="💳 Оплатить / продлить", callback_data="shared:purchase")
+        if not account.get("hasPassword"):
+            kb.button(text="Создать вход на сайте", callback_data="shared:register")
     else:
-        kb.button(text="Создать аккаунт", url=SITE + "/#registration")
+        kb.button(text="Создать логин и пароль", callback_data="shared:signup")
+        kb.button(text="Продолжить только в Telegram", callback_data="shared:guest")
         kb.button(text="Привязать существующий кабинет", url=SITE + "/account/#telegram")
         kb.button(text="Проверить привязку", callback_data="shared:menu")
     kb.button(text="Кабинет на сайте", url=SITE + "/account/")
@@ -80,14 +83,15 @@ async def show(message, tid, edit=False, account=None):
     if account:
         expiry = account.get("subscriptionExpiresAt", 0)
         until = datetime.fromtimestamp(expiry, timezone.utc).strftime("%d.%m.%Y %H:%M UTC") if expiry else "нет подписки"
-        text = (f"<b>TopVPN · {html.escape(account['username'])}</b>\n"
+        title = "TopVPN · " + html.escape(account["username"]) if account.get("hasPassword") else "TopVPN"
+        text = (f"<b>{title}</b>\n"
                 f"Подписка до: {until}\n"
                 f"Подключения: {len(account.get('devices', []))} из {account.get('deviceLimit', 5)}\n\n"
-                "На сайте и в Telegram доступны одни и те же подключения.")
+                + ("На сайте и в Telegram доступны одни и те же подключения." if account.get("hasPassword") else "Вы можете зарегистрироваться на сайте позже: нажмите «Создать вход на сайте» — ваши подключения и подписка сохранятся."))
     else:
-        text = ("<b>TopVPN</b>\n\nСоздайте аккаунт на сайте или войдите в свой кабинет. "
-                "В разделе «Telegram» нажмите «Привязать Telegram» и откройте ссылку в этом боте.\n\n"
-                "После привязки здесь будут ваши подключения и подписка.")
+        text = ("<b>TopVPN</b>\n\nВыберите: создать логин и пароль для сайта или продолжить только в Telegram. "
+                "Зарегистрироваться на сайте и связать его с Telegram можно позже — подписка и подключения сохранятся.\n\n"
+                "Уже есть кабинет? Привяжите его в разделе «Telegram» на сайте.")
     kb = keyboard(account)
     if tid in config.ADMINS:
         kb.button(text="Админ. меню", callback_data="admin_menu")
@@ -136,15 +140,52 @@ async def actions(callback: CallbackQuery, state: FSMContext):
         return
     try:
         parts = callback.data.split(":")
-        if len(parts) < 2 or parts[1] not in {"menu", "add", "device", "rename", "key", "conf", "delete", "confirm"}:
+        if len(parts) < 2 or parts[1] not in {"menu", "add", "guest", "signup", "register", "purchase", "buy", "payment", "device", "rename", "key", "conf", "delete", "confirm"}:
             return
         action = parts[1]
-        if action not in {"menu", "add"} and len(parts) != 3:
+        if action not in {"menu", "add", "guest", "signup", "register", "purchase"} and len(parts) != 3:
             return
         account = await account_for(tid, legacy=False)
+        if action in {"guest", "signup"} and not account:
+            await api(tid, "POST", "/internal/telegram/create", {"telegramId":tid})
+            account = await account_for(tid, legacy=False)
+            if not account:
+                raise APIError("Не удалось создать профиль. Попробуйте ещё раз.")
+            if action == "guest":
+                await show(callback.message, tid, account=account)
+                return
+            action = "register"
         if action == "menu" or not account:
             await state.clear()
             await show(callback.message, tid, account=account)
+            return
+        if action == "register":
+            result = await api(tid, "POST", "/internal/telegram/register-link", {})
+            kb = InlineKeyboardBuilder(); kb.button(text="Выбрать логин и пароль", url=result["url"])
+            await callback.message.answer("Откройте ссылку и выберите логин и пароль. Ссылка одноразовая, действует 10 минут. Не пересылайте её.", reply_markup=kb.as_markup())
+            return
+        if action == "purchase":
+            kb = InlineKeyboardBuilder()
+            for months,price in ((1,300),(3,850),(6,1600),(12,3000)):
+                kb.button(text=f"{months} мес. — {price} ₽", callback_data=f"shared:buy:{months}")
+            kb.button(text="Назад", callback_data="shared:menu"); kb.adjust(1)
+            await callback.message.answer("Выберите срок подписки:", reply_markup=kb.as_markup())
+            return
+        if action == "buy":
+            if parts[2] not in {"1", "3", "6", "12"}:
+                return
+            result = await api(tid, "POST", "/payments", {"months":int(parts[2]), "deviceName":"Основное подключение"})
+            kb = InlineKeyboardBuilder(); kb.button(text="Оплатить", url=result["payUrl"])
+            kb.button(text="Проверить оплату", callback_data="shared:payment:"+result["paymentId"]); kb.adjust(1)
+            await callback.message.answer(("Тестовая оплата: реальные деньги не списываются.\n" if result.get("test") else "") + "После оплаты вернитесь в бот и нажмите «Проверить оплату».", reply_markup=kb.as_markup())
+            return
+        if action == "payment":
+            result = await api(tid, "GET", "/payments/"+parts[2]); payment = result["payment"]
+            if payment.get("fulfilled"):
+                await callback.message.answer("✅ Оплата подтверждена, подключение готово.")
+                await show(callback.message, tid)
+            else:
+                await callback.message.answer("Оплата ещё не подтверждена. Попробуйте проверить позже.")
             return
         if action in {"add", "rename"}:
             device_id = parts[2] if action == "rename" else None
