@@ -25,6 +25,10 @@ class DeviceForm(StatesGroup):
     name = State()
 
 
+class PurchaseForm(StatesGroup):
+    first_device_name = State()
+
+
 class APIError(Exception):
     pass
 
@@ -50,7 +54,10 @@ def keyboard(account=None):
     kb = InlineKeyboardBuilder()
     if account:
         for device in account.get("devices", []):
-            kb.button(text=device["name"], callback_data="shared:device:" + device["id"])
+            label = device["name"]
+            if device.get("endpointHost"):
+                label += " · " + device["endpointHost"]
+            kb.button(text=label[:64], callback_data="shared:device:" + device["id"])
         if len(account.get("devices", [])) < account.get("deviceLimit", 5):
             kb.button(text="➕ Добавить подключение", callback_data="shared:add")
         kb.button(text="🔄 Обновить", callback_data="shared:menu")
@@ -165,6 +172,11 @@ async def actions(callback: CallbackQuery, state: FSMContext):
             await callback.message.answer("Откройте ссылку и выберите логин и пароль. Ссылка одноразовая, действует 10 минут. Не пересылайте её.", reply_markup=kb.as_markup())
             return
         if action == "purchase":
+            if not account.get("devices"):
+                await state.set_state(PurchaseForm.first_device_name)
+                kb = InlineKeyboardBuilder(); kb.button(text="Отмена", callback_data="shared:menu")
+                await callback.message.answer("Введите название первого подключения (до 40 символов):", reply_markup=kb.as_markup())
+                return
             kb = InlineKeyboardBuilder()
             for months,price in ((1,300),(3,850),(6,1600),(12,3000)):
                 kb.button(text=f"{months} мес. — {price} ₽", callback_data=f"shared:buy:{months}")
@@ -174,7 +186,14 @@ async def actions(callback: CallbackQuery, state: FSMContext):
         if action == "buy":
             if parts[2] not in {"1", "3", "6", "12"}:
                 return
-            result = await api(tid, "POST", "/payments", {"months":int(parts[2]), "deviceName":"Основное подключение"})
+            purchase_data = await state.get_data()
+            device_name = purchase_data.get("first_device_name") if not account.get("devices") else None
+            if not account.get("devices") and not device_name:
+                await state.set_state(PurchaseForm.first_device_name)
+                await callback.message.answer("Сначала задайте название первого подключения, затем выберите тариф.")
+                return
+            result = await api(tid, "POST", "/payments", {"months":int(parts[2]), "deviceName":device_name})
+            await state.clear()
             kb = InlineKeyboardBuilder(); kb.button(text="Оплатить", url=result["payUrl"])
             kb.button(text="Проверить оплату", callback_data="shared:payment:"+result["paymentId"]); kb.adjust(1)
             await callback.message.answer(("Тестовая оплата: реальные деньги не списываются.\n" if result.get("test") else "") + "После оплаты вернитесь в бот и нажмите «Проверить оплату».", reply_markup=kb.as_markup())
@@ -224,7 +243,10 @@ async def actions(callback: CallbackQuery, state: FSMContext):
             for label, act in (("Получить ключ", "key"), ("Скачать .conf", "conf"), ("Переименовать", "rename"), ("Удалить", "delete")):
                 kb.button(text=label, callback_data="shared:"+act+":"+did)
             kb.button(text="Все подключения", callback_data="shared:menu"); kb.adjust(1)
-            await callback.message.answer("<b>"+html.escape(device["name"])+"</b>\nСтатус: "+("активно" if device["status"] == "active" else "неактивно"), parse_mode="HTML", reply_markup=kb.as_markup())
+            text = "<b>"+html.escape(device["name"])+"</b>\nСтатус: "+("активно" if device["status"] == "active" else "неактивно")
+            if device.get("endpointHost"):
+                text += "\nСервер: " + html.escape(device["endpointHost"])
+            await callback.message.answer(text, parse_mode="HTML", reply_markup=kb.as_markup())
     except APIError as error:
         await callback.message.answer(str(error))
 
@@ -245,6 +267,26 @@ async def name_received(message: Message, state: FSMContext):
         await show(message, message.from_user.id, account=result["account"])
     except APIError as error:
         await message.answer(str(error))
+
+
+@router.message(PurchaseForm.first_device_name, F.text)
+async def first_device_name_received(message: Message, state: FSMContext):
+    if message.chat.type != "private":
+        return
+    name = message.text.strip()
+    if not 1 <= len(name) <= 40 or any(ord(c) < 32 for c in name):
+        await message.answer("Введите название от 1 до 40 символов, без переносов строк.")
+        return
+    await state.update_data(first_device_name=name)
+    kb = InlineKeyboardBuilder()
+    for months, price in ((1, 300), (3, 850), (6, 1600), (12, 3000)):
+        kb.button(text=f"{months} мес. — {price} ₽", callback_data=f"shared:buy:{months}")
+    kb.button(text="Назад", callback_data="shared:menu")
+    kb.adjust(1)
+    await message.answer(
+        f"Подключение «{html.escape(name)}» будет создано после оплаты. Выберите срок подписки:",
+        reply_markup=kb.as_markup(), parse_mode="HTML",
+    )
 
 
 @router.message(F.web_app_data)

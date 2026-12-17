@@ -33,6 +33,7 @@ class PanelAPI:
             connector = aiohttp.TCPConnector(ssl=config.XUI_VERIFY_SSL)
             self.session = aiohttp.ClientSession(
                 connector=connector,
+                timeout=aiohttp.ClientTimeout(total=10, connect=4, sock_connect=4, sock_read=8),
                 headers={
                     "Authorization": f"Bearer {config.XUI_API_TOKEN}",
                     "Accept": "application/json",
@@ -128,6 +129,7 @@ async def _profile_for(api: PanelAPI, client_id: str):
     vpn_link = await api.export_client_vpn_link(client_id)
     config_text = _decode_vpn_link(vpn_link or "")
     if not vpn_link or not config_text:
+        logger.error("3x-ui did not return a usable vpn:// link for client %s", client_id)
         return None
     return {"client_id": client_id, "config": config_text, "vpn_link": vpn_link}
 
@@ -154,7 +156,9 @@ async def get_client_stats(client_id: str) -> dict:
     try:
         record = await api.get_client(client_id)
         if not record:
-            return {"state": "not_found"}
+            # The bot already has a client ID. A missing API response is more
+            # likely a panel/API failure than a missing local profile.
+            return {"state": "unavailable"}
         client = record.get("client", record)
         traffic = await api.traffic(client_id) or {}
         if not client.get("enable", True) or not traffic.get("enable", True):
@@ -199,11 +203,15 @@ async def create_static_client(profile_name: str):
             client = {
                 "email": profile_name, "subId": secrets.token_hex(8), "totalGB": 0,
                 "expiryTime": 0, "limitIp": 0, "limitHwid": 0, "tgId": 0,
-                "comment": "TopVPN static profile", "enable": True, "reset": 0,
+                "comment": f"TopVPN · {profile_name}", "enable": True, "reset": 0,
                 "resetDay": 0, "resetMax": 0, "security": "",
                 "trafficReset": "never", "trafficResetDay": 1,
             }
-            if await api._request("POST", "/panel/api/clients/add", {"client": client, "inboundIds": [config.INBOUND_ID]}) is None:
+            # Some 3x-ui versions return success with an empty `obj` for add;
+            # verify the client with GET instead of treating that as failure.
+            await api._request("POST", "/panel/api/clients/add", {"client": client, "inboundIds": [config.INBOUND_ID]})
+            if not await api.get_client(profile_name):
+                logger.error("3x-ui did not confirm static client creation: %s", profile_name)
                 return None
         return await _profile_for(api, profile_name)
     finally:

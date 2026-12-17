@@ -811,35 +811,32 @@ async def static_profile_add(callback: CallbackQuery, state: FSMContext):
 
 @router.message(AdminStates.CREATE_STATIC_PROFILE)
 async def process_static_profile_name(message: Message, state: FSMContext):
-    profile_name = message.text
-    profile_data = await create_static_client(profile_name)
+    profile_name = (message.text or "").strip()
+    if not profile_name or len(profile_name) > 64 or any(ord(c) < 32 for c in profile_name):
+        await message.answer("Введите имя от 1 до 64 символов, без переносов строк.")
+        return
+    try:
+        profile_data = await create_static_client(profile_name)
+        if not profile_data:
+            await message.answer("Не удалось создать профиль в панели или получить его vpn:// ссылку. Проверьте журнал awgbot.")
+            await state.clear()
+            return
 
-    if profile_data:
-        config_file = BufferedInputFile(
-            profile_data["config"].encode("utf-8"),
-            filename="vpn.conf",
-        )
-
-        await create_static_profile(profile_name, profile_data["config"])
-        profiles = await get_static_profiles()
-        for profile in profiles:
-            if profile.name == profile_name:
-                id = profile.id
+        config_file = BufferedInputFile(profile_data["config"].encode("utf-8"), filename=f"{profile_name}.conf")
+        profile = await create_static_profile(profile_name, profile_data["config"])
         builder = InlineKeyboardBuilder()
-        builder.button(text="🗑️ Удалить", callback_data=f"delete_static_{id}")
+        builder.button(text="🗑️ Удалить", callback_data=f"delete_static_{profile.id}")
         await message.answer_document(
             document=config_file,
             caption=f"Профиль создан: {profile_name}",
             reply_markup=builder.as_markup(),
         )
-        await message.answer(
-            f"<pre>{html.escape(profile_data['vpn_link'])}</pre>",
-            parse_mode="HTML",
-        )
-    else:
-        await message.answer("Ошибка при создании профиля")
-
-    await state.clear()
+        await message.answer(f"<pre>{html.escape(profile_data['vpn_link'])}</pre>", parse_mode="HTML")
+    except Exception:
+        logger.exception("Static profile creation failed for %s", profile_name)
+        await message.answer("Ошибка при создании профиля. Подробности записаны в журнал awgbot.")
+    finally:
+        await state.clear()
 
 @router.callback_query(F.data == "static_profile_list")
 async def static_profile_list(callback: CallbackQuery):

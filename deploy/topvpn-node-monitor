@@ -1,0 +1,19 @@
+#!/bin/sh
+# Forced SSH command: expose read-only metrics, never a shell.
+set -eu
+export LC_ALL=C
+case "${SSH_ORIGINAL_COMMAND:-}" in
+    stats)
+        top -bn2 -d 0.2 | grep 'Cpu(s)' | tail -n 1
+        free -m
+        df -h /
+        ;;
+    network)
+        cat /sys/class/net/ens3/statistics/rx_bytes
+        cat /sys/class/net/ens3/statistics/tx_bytes
+        ;;
+    *)
+        echo 'Unsupported monitoring command' >&2
+        exit 64
+        ;;
+esac
