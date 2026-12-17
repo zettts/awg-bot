@@ -115,11 +115,21 @@ async def get_all_users(with_subscription: bool = None):
 
 async def create_static_profile(name: str, awg_config: str):
     with Session() as session:
-        profile = StaticProfile(name=name, awg_config=awg_config)
-        session.add(profile)
+        # A previous attempt may have created the panel client and DB row, then
+        # failed while sending the file. Reuse that row so retrying is safe.
+        profile = session.query(StaticProfile).filter_by(name=name).order_by(StaticProfile.id).first()
+        if profile:
+            profile.awg_config = awg_config
+        else:
+            profile = StaticProfile(name=name, awg_config=awg_config)
+            session.add(profile)
+            session.flush()
+        profile_id = profile.id
         session.commit()
         logger.info(f"✅ Static profile created: {name}")
-        return profile
+        # Return a scalar: ORM instances expire on commit and become detached
+        # when this session closes.
+        return profile_id
 
 async def get_static_profiles():
     with Session() as session:

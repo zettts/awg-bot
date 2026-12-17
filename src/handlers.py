@@ -823,9 +823,9 @@ async def process_static_profile_name(message: Message, state: FSMContext):
             return
 
         config_file = BufferedInputFile(profile_data["config"].encode("utf-8"), filename=f"{profile_name}.conf")
-        profile = await create_static_profile(profile_name, profile_data["config"])
+        profile_id = await create_static_profile(profile_name, profile_data["config"])
         builder = InlineKeyboardBuilder()
-        builder.button(text="🗑️ Удалить", callback_data=f"delete_static_{profile.id}")
+        builder.button(text="🗑️ Удалить", callback_data=f"delete_static_{profile_id}")
         await message.answer_document(
             document=config_file,
             caption=f"Профиль создан: {profile_name}",
