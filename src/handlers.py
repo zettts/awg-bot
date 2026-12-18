@@ -840,14 +840,19 @@ async def process_static_profile_name(message: Message, state: FSMContext):
 
 @router.callback_query(F.data == "static_profile_list")
 async def static_profile_list(callback: CallbackQuery):
+    await callback.answer()
     profiles = await get_static_profiles()
     if not profiles:
-        await callback.answer("Нет статических профилей")
+        await callback.message.answer("Нет статических профилей")
         return
     
     for profile in profiles:
         builder = InlineKeyboardBuilder()
         builder.button(text="🗑️ Удалить", callback_data=f"delete_static_{profile.id}")
+        safe_name = profile.name or f"Профиль {profile.id}"
+        safe_filename = re.sub(r"[^A-Za-z0-9_.-]+", "_", safe_name).strip("._-")[:48]
+        if not safe_filename:
+            safe_filename = f"static-profile-{profile.id}"
         
         # Генерация QR-кода локально
         qr = qrcode.QRCode(version=1, box_size=10, border=5)
@@ -863,9 +868,18 @@ async def static_profile_list(callback: CallbackQuery):
         
         await callback.message.answer_photo(
             photo=photo,
-            caption=f"**{profile.name}**\n`{profile.awg_config}`", 
+            caption=f"<b>{html.escape(safe_name)}</b>",
             reply_markup=builder.as_markup(), 
-            parse_mode='Markdown'
+            parse_mode="HTML",
+        )
+        config_file = BufferedInputFile(
+            profile.awg_config.encode("utf-8"),
+            filename=f"{safe_filename}.conf",
+        )
+        await callback.message.answer_document(
+            document=config_file,
+            caption=f"Конфигурация профиля «{html.escape(safe_name)}»",
+            parse_mode="HTML",
         )
 
 @router.callback_query(F.data.startswith("delete_static_"))
