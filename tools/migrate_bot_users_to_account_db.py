@@ -35,7 +35,23 @@ def config_value(config, key):
     return ""
 
 
-def run(account_path, bot_path, panel_path):
+def create_guest_account(db, tid, registration_date, subscription_end):
+    account_id = str(uuid.uuid4())
+    username = f"tg_{tid}"
+    suffix = 0
+    while db.execute("SELECT 1 FROM accounts WHERE username=? COLLATE NOCASE", (username,)).fetchone():
+        suffix += 1
+        username = f"tg_{tid}_{suffix}"
+    now = int(dt.datetime.now(dt.timezone.utc).timestamp())
+    token_hash = hashlib.sha256(secrets.token_bytes(32)).hexdigest()
+    db.execute("INSERT INTO accounts(id,username,token_hash,status,created_at,updated_at,subscription_expires_at) VALUES(?,?,?,?,?,?,?)",
+               (account_id, username, token_hash, "active", ts(registration_date) or now,
+                now, ts(subscription_end)))
+    db.execute("INSERT INTO telegram_links(telegram_id,account_id,created_at) VALUES(?,?,?)", (tid, account_id, now))
+    return account_id
+
+
+def run(account_path, bot_path, panel_path, archive_bot_path=None):
     db = sqlite3.connect(account_path, timeout=30)
     db.row_factory = sqlite3.Row
     db.execute("PRAGMA foreign_keys=ON")
@@ -65,18 +81,7 @@ def run(account_path, bot_path, panel_path):
                 account_id = link["account_id"]
                 linked += 1
             else:
-                account_id = str(uuid.uuid4())
-                username = f"tg_{tid}"
-                suffix = 0
-                while db.execute("SELECT 1 FROM accounts WHERE username=? COLLATE NOCASE", (username,)).fetchone():
-                    suffix += 1
-                    username = f"tg_{tid}_{suffix}"
-                now = int(dt.datetime.now(dt.timezone.utc).timestamp())
-                token_hash = hashlib.sha256(secrets.token_bytes(32)).hexdigest()
-                db.execute("INSERT INTO accounts(id,username,token_hash,status,created_at,updated_at,subscription_expires_at) VALUES(?,?,?,?,?,?,?)",
-                           (account_id, username, token_hash, "active", ts(user["registration_date"]) or now,
-                            now, ts(user["subscription_end"])))
-                db.execute("INSERT INTO telegram_links(telegram_id,account_id,created_at) VALUES(?,?,?)", (tid, account_id, now))
+                account_id = create_guest_account(db, tid, user["registration_date"], user["subscription_end"])
                 imported += 1
 
             profile = parse_profile(user["awg_profile_data"])
@@ -104,6 +109,23 @@ def run(account_path, bot_path, panel_path):
                            (str(uuid.uuid4()), account_id, email, name, now, now))
                 devices += 1
 
+        if archive_bot_path:
+            db.execute("ATTACH DATABASE ? AS archive", (archive_bot_path,))
+            archive_columns = {r[1] for r in db.execute("PRAGMA archive.table_info(users)")}
+            if "telegram_id" not in archive_columns:
+                raise RuntimeError("Archive bot database has no telegram_id column")
+            for user in db.execute("SELECT * FROM archive.users").fetchall():
+                tid = int(user["telegram_id"])
+                if db.execute("SELECT 1 FROM legacy.users WHERE telegram_id=?", (tid,)).fetchone():
+                    continue
+                if not db.execute("SELECT 1 FROM users WHERE telegram_id=?", (tid,)).fetchone():
+                    db.execute("INSERT INTO users(telegram_id,full_name,username,registration_date,subscription_end,awg_profile_data,is_admin,notified) VALUES(?,?,?,?,?,NULL,?,?)",
+                               (tid, user["full_name"], user["username"], user["registration_date"],
+                                user["subscription_end"], int(user["is_admin"] or 0), int(user["notified"] or 0)))
+                if not db.execute("SELECT 1 FROM telegram_links WHERE telegram_id=?", (tid,)).fetchone():
+                    create_guest_account(db, tid, user["registration_date"], user["subscription_end"])
+                    imported += 1
+
         db.commit()
     except Exception:
         db.rollback()
@@ -119,5 +141,6 @@ if __name__ == "__main__":
     parser.add_argument("--accounts", required=True)
     parser.add_argument("--bot", required=True)
     parser.add_argument("--panel", required=True)
+    parser.add_argument("--archive-bot")
     args = parser.parse_args()
-    print("legacy_users,accounts_created,already_linked,devices_imported", *run(args.accounts, args.bot, args.panel), sep=",")
+    print("legacy_users,accounts_created,already_linked,devices_imported", *run(args.accounts, args.bot, args.panel, args.archive_bot), sep=",")
