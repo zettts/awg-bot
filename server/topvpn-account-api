@@ -1,0 +1,2015 @@
+#!/usr/bin/env python3
+"""Account and sandbox payment API for the TopVPN public site."""
+from __future__ import annotations
+
+import base64, calendar, hashlib, hmac, json, os, re, secrets, smtplib, sqlite3, ssl, subprocess, tempfile, threading, time, unicodedata, urllib.error, urllib.request, uuid
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from email.message import EmailMessage
+from email.utils import formataddr
+from http import HTTPStatus
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import quote, unquote, urlencode, urlsplit
+
+BIND_ADDR = os.environ.get("TOPVPN_ACCOUNT_BIND", "10.10.0.1")
+PORT = int(os.environ.get("TOPVPN_ACCOUNT_PORT", "8090"))
+DB_PATH = os.environ.get("TOPVPN_ACCOUNT_DB", "/var/lib/topvpn-account/accounts.db")
+ALLOWED_ORIGINS = {
+    value.strip().rstrip("/")
+    for value in os.environ.get("TOPVPN_ACCOUNT_ORIGINS", os.environ.get("TOPVPN_ACCOUNT_ORIGIN", "https://gotopvpn.github.io")).split(",")
+    if value.strip()
+}
+ROLLYPAY_API_URL = os.environ.get("ROLLYPAY_API_URL", "https://api.rollypay.io/api/v1")
+ROLLYPAY_API_KEY = os.environ.get("ROLLYPAY_API_KEY", "")
+ROLLYPAY_TERMINAL_ID = os.environ.get("ROLLYPAY_TERMINAL_ID", "")
+ROLLYPAY_TEST_MODE = os.environ.get("ROLLYPAY_TEST_MODE", "true").lower() in ("1", "true", "yes")
+PUBLIC_ACCOUNT_URL = os.environ.get("TOPVPN_PUBLIC_ACCOUNT_URL", "https://topvpn.site/account/")
+PUBLIC_SITE_URL = os.environ.get("TOPVPN_PUBLIC_SITE_URL", "https://topvpn.site").rstrip("/")
+SMTP_HOST = os.environ.get("TOPVPN_EMAIL_SMTP_HOST", "")
+SMTP_PORT = int(os.environ.get("TOPVPN_EMAIL_SMTP_PORT", "587"))
+SMTP_USERNAME = os.environ.get("TOPVPN_EMAIL_SMTP_USERNAME", "")
+SMTP_PASSWORD = os.environ.get("TOPVPN_EMAIL_SMTP_PASSWORD", "")
+EMAIL_FROM = os.environ.get("TOPVPN_EMAIL_FROM", "support@topvpn.site")
+EMAIL_FROM_NAME = os.environ.get("TOPVPN_EMAIL_FROM_NAME", "Поддержка TopVPN")
+SUPPORT_NOTIFICATION_EMAIL = os.environ.get("TOPVPN_SUPPORT_NOTIFICATION_EMAIL", "")
+XUI_BASE_URL = os.environ.get("TOPVPN_XUI_URL", "http://127.0.0.1:2053")
+XUI_API_TOKEN = os.environ.get("XUI_API_TOKEN", "")
+XUI_INBOUND_ID = int(os.environ.get("TOPVPN_XUI_INBOUND_ID", "1"))
+SUPPORT_ADMIN_TOKEN = os.environ.get("TOPVPN_SUPPORT_ADMIN_TOKEN", "")
+EMAIL_STATS_TOKEN = os.environ.get("TOPVPN_EMAIL_STATS_TOKEN", "")
+REFERRAL_ADMIN_TOKEN = os.environ.get("TOPVPN_REFERRAL_ADMIN_TOKEN", SUPPORT_ADMIN_TOKEN)
+REFERRAL_HOLD_DAYS = max(0, int(os.environ.get("TOPVPN_REFERRAL_HOLD_DAYS", "14")))
+AWG_ENDPOINT_HOSTS = tuple(dict.fromkeys(
+    host.strip().lower().rstrip(".")
+    for host in os.environ.get("TOPVPN_AWG_ENDPOINT_HOSTS", "").split(",")
+    if host.strip()
+))
+GOOGLE_PLAY_PACKAGE_NAME = os.environ.get("TOPVPN_GOOGLE_PLAY_PACKAGE_NAME", "org.top.vpn")
+GOOGLE_PLAY_PRODUCT_ID = os.environ.get("TOPVPN_GOOGLE_PLAY_PRODUCT_ID", "topvpn_subscription")
+GOOGLE_PLAY_SERVICE_ACCOUNT_FILE = os.environ.get("TOPVPN_GOOGLE_PLAY_SERVICE_ACCOUNT_FILE", "")
+GOOGLE_PLAY_TOKEN = None
+GOOGLE_PLAY_TOKEN_EXPIRES = 0
+GOOGLE_PLAY_TOKEN_LOCK = threading.Lock()
+USERNAME_RE = re.compile(r"^[a-z][a-z0-9_]{2,23}$")
+PLATFORMS = {"ios", "android", "windows", "macos", "linux"}
+TARIFFS = {1: 300, 3: 850, 6: 1600, 12: 3000}
+BOT_API_TOKEN = os.environ.get("TOPVPN_BOT_API_TOKEN", "")
+MAX_DEVICES = 5
+DEVICES_LOCK = threading.RLock()
+PBKDF2_ITERATIONS = 600_000
+FINALIZE_LOCK = threading.Lock()
+
+@contextmanager
+def db():
+    connection = sqlite3.connect(DB_PATH, timeout=5)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA journal_mode=WAL")
+    connection.execute("PRAGMA foreign_keys=ON")
+    try:
+        with connection:
+            yield connection
+    finally:
+        connection.close()
+
+def initialize():
+    os.makedirs(os.path.dirname(DB_PATH), mode=0o700, exist_ok=True)
+    with db() as connection:
+        connection.executescript("""
+        CREATE TABLE IF NOT EXISTS accounts (
+          id TEXT PRIMARY KEY, username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+          token_hash TEXT NOT NULL UNIQUE, status TEXT NOT NULL DEFAULT 'active',
+          created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_accounts_token_hash ON accounts(token_hash);
+        CREATE TABLE IF NOT EXISTS payments (
+          id TEXT PRIMARY KEY, account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+          provider_id TEXT UNIQUE, order_id TEXT NOT NULL UNIQUE, months INTEGER NOT NULL,
+          platform TEXT NOT NULL, amount INTEGER NOT NULL, status TEXT NOT NULL,
+          test INTEGER NOT NULL, pay_url TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_payments_account ON payments(account_id, created_at DESC);
+        CREATE TABLE IF NOT EXISTS google_play_purchases (
+          purchase_token_hash TEXT PRIMARY KEY,
+          account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+          product_id TEXT NOT NULL, base_plan_id TEXT, order_id TEXT,
+          expiry_at INTEGER NOT NULL, state TEXT NOT NULL,
+          device_name TEXT, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+          fulfilled_at INTEGER, fulfillment_error TEXT
+        );
+        CREATE INDEX IF NOT EXISTS idx_google_play_account ON google_play_purchases(account_id, expiry_at DESC);
+        CREATE TABLE IF NOT EXISTS devices (
+          id TEXT PRIMARY KEY, account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+          xui_email TEXT NOT NULL UNIQUE, display_name TEXT NOT NULL,
+          created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL,
+          UNIQUE(account_id, display_name COLLATE NOCASE)
+        );
+        CREATE INDEX IF NOT EXISTS idx_devices_account ON devices(account_id, created_at);
+        CREATE TABLE IF NOT EXISTS support_tickets (
+          id TEXT PRIMARY KEY, account_id TEXT REFERENCES accounts(id) ON DELETE SET NULL,
+          guest_token_hash TEXT, display_name TEXT NOT NULL, email TEXT,
+          subject TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open',
+          created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_support_account ON support_tickets(account_id, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_support_updated ON support_tickets(updated_at DESC);
+        CREATE TABLE IF NOT EXISTS support_messages (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          ticket_id TEXT NOT NULL REFERENCES support_tickets(id) ON DELETE CASCADE,
+          author TEXT NOT NULL, body TEXT NOT NULL, created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_support_messages ON support_messages(ticket_id, id);
+        CREATE TABLE IF NOT EXISTS email_notifications (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          account_id TEXT NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+          notification_type TEXT NOT NULL, subscription_expires_at INTEGER NOT NULL,
+          status TEXT NOT NULL DEFAULT 'pending', updated_at INTEGER NOT NULL,
+          UNIQUE(account_id, notification_type, subscription_expires_at)
+        );
+        CREATE TABLE IF NOT EXISTS email_send_usage (
+          period TEXT PRIMARY KEY, attempts INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS password_reset_requests (
+          account_id TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+          token_hash TEXT NOT NULL, expires_at INTEGER NOT NULL, sent_at INTEGER NOT NULL,
+          attempts INTEGER NOT NULL DEFAULT 0
+        );
+        """)
+        columns = {row[1] for row in connection.execute("PRAGMA table_info(accounts)")}
+        if "password_salt" not in columns:
+            connection.execute("ALTER TABLE accounts ADD COLUMN password_salt TEXT")
+        if "password_hash" not in columns:
+            connection.execute("ALTER TABLE accounts ADD COLUMN password_hash TEXT")
+        if "subscription_expires_at" not in columns:
+            connection.execute("ALTER TABLE accounts ADD COLUMN subscription_expires_at INTEGER NOT NULL DEFAULT 0")
+        for name, definition in (
+            ("email", "TEXT"), ("email_verified_at", "INTEGER"), ("pending_email", "TEXT"),
+            ("email_verification_hash", "TEXT"), ("email_verification_expires_at", "INTEGER"),
+            ("email_verification_sent_at", "INTEGER"), ("email_verification_attempts", "INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if name not in columns:
+                connection.execute(f"ALTER TABLE accounts ADD COLUMN {name} {definition}")
+        connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_email_unique ON accounts(email) WHERE email IS NOT NULL")
+        connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_accounts_pending_email_unique ON accounts(pending_email) WHERE pending_email IS NOT NULL")
+        payment_columns = {row[1] for row in connection.execute("PRAGMA table_info(payments)")}
+        if "fulfilled_at" not in payment_columns:
+            connection.execute("ALTER TABLE payments ADD COLUMN fulfilled_at INTEGER")
+        if "fulfillment_error" not in payment_columns:
+            connection.execute("ALTER TABLE payments ADD COLUMN fulfillment_error TEXT")
+        if "device_name" not in payment_columns:
+            connection.execute("ALTER TABLE payments ADD COLUMN device_name TEXT")
+        connection.executescript("""
+        CREATE TABLE IF NOT EXISTS telegram_links (
+          telegram_id INTEGER PRIMARY KEY, account_id TEXT NOT NULL UNIQUE REFERENCES accounts(id),
+          created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS telegram_link_codes (
+          code_hash TEXT PRIMARY KEY, account_id TEXT NOT NULL UNIQUE REFERENCES accounts(id),
+          expires_at INTEGER NOT NULL, created_at INTEGER NOT NULL
+        );
+        """)
+        connection.executescript("""
+        CREATE TABLE IF NOT EXISTS telegram_registration_codes (
+          token_hash TEXT PRIMARY KEY, account_id TEXT NOT NULL UNIQUE REFERENCES accounts(id),
+          created_at INTEGER NOT NULL, expires_at INTEGER NOT NULL
+        );
+        """)
+        initialize_referrals(connection)
+
+
+def initialize_referrals(connection):
+    """Additive migrations only: existing accounts/payments retain their values."""
+    connection.executescript("""
+        CREATE TABLE IF NOT EXISTS referral_partners (
+          id TEXT PRIMARY KEY, account_id TEXT NOT NULL UNIQUE REFERENCES accounts(id),
+          name TEXT NOT NULL, code TEXT NOT NULL COLLATE NOCASE UNIQUE,
+          commission_percent INTEGER NOT NULL CHECK(commission_percent BETWEEN 0 AND 100),
+          discount_percent INTEGER NOT NULL CHECK(discount_percent BETWEEN 0 AND 90),
+          commission_months INTEGER NOT NULL CHECK(commission_months BETWEEN 0 AND 120),
+          active INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS referral_attributions (
+          account_id TEXT PRIMARY KEY REFERENCES accounts(id),
+          partner_id TEXT NOT NULL REFERENCES referral_partners(id),
+          code TEXT NOT NULL, created_at INTEGER NOT NULL,
+          first_payment_id TEXT, reward_until INTEGER
+        );
+        CREATE INDEX IF NOT EXISTS idx_referral_attributions_partner ON referral_attributions(partner_id);
+        CREATE TABLE IF NOT EXISTS referral_payouts (
+          id TEXT PRIMARY KEY, partner_id TEXT NOT NULL REFERENCES referral_partners(id),
+          amount_kopecks INTEGER NOT NULL CHECK(amount_kopecks > 0),
+          transfer_reference TEXT NOT NULL UNIQUE, created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS referral_commissions (
+          id TEXT PRIMARY KEY, partner_id TEXT NOT NULL REFERENCES referral_partners(id),
+          payment_id TEXT NOT NULL REFERENCES payments(id),
+          kind TEXT NOT NULL CHECK(kind IN ('earned','reversal')),
+          amount_kopecks INTEGER NOT NULL, commission_percent INTEGER NOT NULL,
+          status TEXT NOT NULL CHECK(status IN ('pending','paid','void')),
+          available_at INTEGER NOT NULL, created_at INTEGER NOT NULL,
+          payout_id TEXT REFERENCES referral_payouts(id), UNIQUE(payment_id,kind)
+        );
+        CREATE INDEX IF NOT EXISTS idx_referral_commissions_partner ON referral_commissions(partner_id,status,available_at);
+    """)
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(payments)")}
+    for name, definition in (
+        ("base_amount", "INTEGER"), ("promo_code", "TEXT"),
+        ("referral_partner_id", "TEXT REFERENCES referral_partners(id)"),
+        ("commission_percent", "INTEGER NOT NULL DEFAULT 0"),
+        ("commission_months", "INTEGER NOT NULL DEFAULT 0"),
+    ):
+        if name not in columns:
+            connection.execute(f"ALTER TABLE payments ADD COLUMN {name} {definition}")
+
+
+class ReferralError(ValueError):
+    pass
+
+
+def normalize_referral_code(value):
+    value = unicodedata.normalize("NFKC", value).strip().upper() if isinstance(value, str) else ""
+    return value if re.fullmatch(r"[A-Z0-9][A-Z0-9_-]{2,31}", value) else ""
+
+
+def referral_quote(connection, months, account_id=None, code="", explicit=False):
+    if months not in TARIFFS:
+        raise ReferralError("Выберите тариф")
+    attribution = connection.execute("SELECT * FROM referral_attributions WHERE account_id=?", (account_id,)).fetchone() if account_id else None
+    code = normalize_referral_code(code)
+    if explicit and not code:
+        raise ReferralError("Проверьте промокод: 3–32 латинских символа, цифры, дефис или _")
+    if attribution and not explicit:
+        # Resolve by stable partner identity, not the historical code string:
+        # partners may rename a promo code without detaching existing buyers.
+        partner = connection.execute("SELECT * FROM referral_partners WHERE id=? AND active=1", (attribution["partner_id"],)).fetchone()
+    else:
+        partner = connection.execute("SELECT * FROM referral_partners WHERE code=? COLLATE NOCASE AND active=1", (code,)).fetchone() if code else None
+    if explicit and not partner:
+        raise ReferralError("Промокод не найден или больше не действует")
+    if partner and account_id:
+        if partner["account_id"] == account_id:
+            if explicit:
+                raise ReferralError("Свой партнёрский промокод использовать нельзя")
+            partner = None
+        elif attribution and attribution["partner_id"] != partner["id"]:
+            if explicit:
+                raise ReferralError("Аккаунт уже закреплён за другим партнёром")
+            partner = None
+        elif not attribution and connection.execute(
+            "SELECT 1 FROM payments WHERE account_id=? AND test=0 AND status='paid' LIMIT 1", (account_id,)
+        ).fetchone():
+            if explicit:
+                raise ReferralError("Этот промокод предназначен для новых покупателей")
+            partner = None
+    discount = partner["discount_percent"] if partner else 0
+    amount = max(1, (TARIFFS[months] * (100 - discount) + 50) // 100)
+    return {"months": months, "baseAmount": TARIFFS[months], "amount": amount,
+            "discountPercent": discount, "promoCode": partner["code"] if partner else "",
+            "partner": partner}
+
+
+def bind_referral(connection, account_id, partner, now):
+    if partner and partner["account_id"] != account_id:
+        connection.execute("INSERT OR IGNORE INTO referral_attributions(account_id,partner_id,code,created_at) VALUES(?,?,?,?)",
+                           (account_id, partner["id"], partner["code"], now))
+
+
+def record_referral_commission(connection, payment_id, now):
+    """Only fulfilled, real payments earn money; UNIQUE(payment_id,kind) deduplicates retries."""
+    payment = connection.execute("SELECT * FROM payments WHERE id=?", (payment_id,)).fetchone()
+    if not payment or payment["test"] or payment["status"] != "paid" or not payment["fulfilled_at"] or not payment["referral_partner_id"]:
+        return
+    attribution = connection.execute("SELECT * FROM referral_attributions WHERE account_id=? AND partner_id=?",
+                                     (payment["account_id"], payment["referral_partner_id"])).fetchone()
+    if not attribution:
+        return
+    if not attribution["first_payment_id"]:
+        until = add_months(now, payment["commission_months"]) if payment["commission_months"] else now
+        connection.execute("UPDATE referral_attributions SET first_payment_id=?,reward_until=? WHERE account_id=?",
+                           (payment_id, until, payment["account_id"]))
+    elif attribution["first_payment_id"] != payment_id and now >= int(attribution["reward_until"] or 0):
+        return
+    amount = payment["amount"] * payment["commission_percent"]  # RUB × percentage = kopecks.
+    if amount:
+        connection.execute("""INSERT OR IGNORE INTO referral_commissions
+            (id,partner_id,payment_id,kind,amount_kopecks,commission_percent,status,available_at,created_at)
+            VALUES(?,?,?,'earned',?,?,'pending',?,?)""",
+            (str(uuid.uuid4()), payment["referral_partner_id"], payment_id, amount,
+             payment["commission_percent"], now + REFERRAL_HOLD_DAYS * 86400, now))
+
+
+def reverse_referral_commission(connection, payment_id, now):
+    entry = connection.execute("SELECT * FROM referral_commissions WHERE payment_id=? AND kind='earned'", (payment_id,)).fetchone()
+    if not entry or entry["status"] == "void":
+        return
+    if entry["status"] == "paid":
+        connection.execute("""INSERT OR IGNORE INTO referral_commissions
+            (id,partner_id,payment_id,kind,amount_kopecks,commission_percent,status,available_at,created_at)
+            VALUES(?,?,?,'reversal',?,?,'pending',?,?)""",
+            (str(uuid.uuid4()), entry["partner_id"], payment_id, -entry["amount_kopecks"], entry["commission_percent"], now, now))
+    else:
+        connection.execute("UPDATE referral_commissions SET status='void' WHERE id=?", (entry["id"],))
+
+
+def partner_payload(connection, partner, details=False):
+    now = int(time.time())
+    stats = connection.execute("""SELECT
+        COALESCE(SUM(CASE WHEN c.status='pending' AND c.available_at<=? AND (c.kind='reversal' OR p.status='paid') THEN c.amount_kopecks ELSE 0 END),0) available,
+        COALESCE(SUM(CASE WHEN c.status='pending' AND (c.available_at>? OR (c.kind='earned' AND p.status!='paid')) THEN c.amount_kopecks ELSE 0 END),0) pending,
+        COALESCE(SUM(CASE WHEN c.status!='void' THEN c.amount_kopecks ELSE 0 END),0) earned
+        FROM referral_commissions c JOIN payments p ON p.id=c.payment_id WHERE c.partner_id=?""", (now, now, partner["id"])).fetchone()
+    result = {"id": partner["id"], "name": partner["name"], "code": partner["code"],
+              "active": bool(partner["active"]), "commissionPercent": partner["commission_percent"],
+              "discountPercent": partner["discount_percent"], "commissionMonths": partner["commission_months"],
+              "link": PUBLIC_SITE_URL + "/?ref=" + partner["code"], "holdDays": REFERRAL_HOLD_DAYS,
+              "availableKopecks": stats["available"], "pendingKopecks": stats["pending"], "earnedKopecks": stats["earned"],
+              "paidKopecks": connection.execute("SELECT COALESCE(SUM(amount_kopecks),0) FROM referral_payouts WHERE partner_id=?", (partner["id"],)).fetchone()[0],
+              "registrations": connection.execute("SELECT count(*) FROM referral_attributions WHERE partner_id=?", (partner["id"],)).fetchone()[0],
+              "buyers": connection.execute("SELECT count(*) FROM referral_attributions WHERE partner_id=? AND first_payment_id IS NOT NULL", (partner["id"],)).fetchone()[0]}
+    if details:
+        result["commissions"] = [dict(row) for row in connection.execute("""SELECT c.id,c.kind,c.amount_kopecks,c.status,c.available_at,c.created_at,
+            c.commission_percent,p.amount AS payment_amount,p.status AS payment_status,p.months FROM referral_commissions c
+            JOIN payments p ON p.id=c.payment_id WHERE c.partner_id=? ORDER BY c.created_at DESC,c.rowid DESC LIMIT 200""", (partner["id"],))]
+        result["payouts"] = [dict(row) for row in connection.execute("SELECT id,amount_kopecks,transfer_reference,created_at FROM referral_payouts WHERE partner_id=? ORDER BY created_at DESC LIMIT 100", (partner["id"],))]
+    return result
+
+
+def partner_terms(payload, current=None):
+    values = {}
+    for field, column, maximum, default in (
+        ("commissionPercent", "commission_percent", 100, 0),
+        ("discountPercent", "discount_percent", 90, 0),
+        ("commissionMonths", "commission_months", 120, 12),
+    ):
+        value = payload.get(field, current[column] if current else default)
+        if type(value) is not int or not 0 <= value <= maximum:
+            raise ReferralError(f"Поле {field}: целое число от 0 до {maximum}")
+        values[column] = value
+    active = payload.get("active", bool(current["active"]) if current else True)
+    if type(active) is not bool:
+        raise ReferralError("Поле active должно быть true или false")
+    values["active"] = int(active)
+    name = payload.get("name", current["name"] if current else "")
+    if not isinstance(name, str) or not 1 <= len(name.strip()) <= 80:
+        raise ReferralError("Укажите имя партнёра длиной до 80 символов")
+    values["name"] = name.strip()
+    return values
+
+
+def refresh_referral_payments():
+    """Track refunds after checkout polling has stopped; never invent provider states."""
+    now = int(time.time())
+    with db() as connection:
+        payments = connection.execute("""SELECT DISTINCT p.id,p.provider_id FROM payments p
+            JOIN referral_commissions c ON c.payment_id=p.id AND c.kind='earned'
+            WHERE lower(p.status) NOT IN ('refunded','chargeback','reversed') AND c.status!='void'
+            AND p.test=0 AND p.updated_at<? ORDER BY p.updated_at LIMIT 25""", (now-300,)).fetchall()
+    for payment in payments:
+        try:
+            result = rollypay_request("GET", "payments/" + payment["provider_id"])
+            status = str(result.get("status", "paid"))
+            with db() as connection:
+                connection.execute("UPDATE payments SET status=?,updated_at=? WHERE id=?", (status,now,payment["id"]))
+                if status.lower() in {"refunded", "chargeback", "reversed"}:
+                    reverse_referral_commission(connection, payment["id"], now)
+        except (RuntimeError, urllib.error.URLError, TimeoutError, json.JSONDecodeError):
+            continue
+
+def normalize_username(value):
+    return unicodedata.normalize("NFKC", value).strip().lower() if isinstance(value, str) else ""
+
+def username_error(username):
+    if not username:
+        return "Введите имя аккаунта"
+    if not USERNAME_RE.fullmatch(username):
+        return "От 3 до 24 символов: латинские буквы, цифры и _. Первый символ — буква"
+    return None
+
+def password_error(password):
+    if not isinstance(password, str) or len(password) < 8:
+        return "Пароль должен содержать не менее 8 символов"
+    if len(password) > 128:
+        return "Пароль слишком длинный"
+    return None
+
+def normalize_device_name(value):
+    return " ".join(value.strip().split()) if isinstance(value, str) else ""
+
+def device_name_error(value):
+    if not value:
+        return "Введите название подключения"
+    if len(value) > 40:
+        return "Название подключения должно быть короче 40 символов"
+    return None
+
+def password_digest(password, salt_hex):
+    return hashlib.pbkdf2_hmac("sha256", password.encode(), bytes.fromhex(salt_hex), PBKDF2_ITERATIONS).hex()
+
+def token_digest(token):
+    return hashlib.sha256(token.encode()).hexdigest()
+
+def email_is_configured():
+    return bool(SMTP_HOST and SMTP_USERNAME and SMTP_PASSWORD and EMAIL_FROM)
+
+def reserve_email_quota():
+    now = datetime.now(timezone.utc)
+    daily_period = "day:" + now.strftime("%Y-%m-%d")
+    monthly_period = "month:" + now.strftime("%Y-%m")
+    with db() as connection:
+        connection.execute("BEGIN IMMEDIATE")
+        connection.execute("INSERT OR IGNORE INTO email_send_usage(period,attempts) VALUES(?,0)", (daily_period,))
+        connection.execute("INSERT OR IGNORE INTO email_send_usage(period,attempts) VALUES(?,0)", (monthly_period,))
+        daily = connection.execute("SELECT attempts FROM email_send_usage WHERE period=?", (daily_period,)).fetchone()[0]
+        monthly = connection.execute("SELECT attempts FROM email_send_usage WHERE period=?", (monthly_period,)).fetchone()[0]
+        if daily >= 100 or monthly >= 3000:
+            print("Email Delivery Free Tier quota guard reached", flush=True)
+            return False
+        connection.execute("UPDATE email_send_usage SET attempts=attempts+1 WHERE period IN (?,?)", (daily_period,monthly_period))
+    return True
+
+def send_email(recipient, subject, body):
+    if not email_is_configured():
+        return False
+    if not reserve_email_quota():
+        return False
+    message = EmailMessage()
+    message["From"] = formataddr((EMAIL_FROM_NAME, EMAIL_FROM))
+    message["To"] = recipient
+    message["Subject"] = subject
+    message.set_content(body)
+    try:
+        with smtplib.SMTP(SMTP_HOST, SMTP_PORT, timeout=15) as smtp:
+            smtp.ehlo()
+            smtp.starttls(context=ssl.create_default_context())
+            smtp.ehlo()
+            smtp.login(SMTP_USERNAME, SMTP_PASSWORD)
+            smtp.send_message(message)
+        return True
+    except Exception as error:
+        print(f"Email delivery failed: {type(error).__name__}", flush=True)
+        return False
+
+def account_payload(account):
+    ensure_legacy_device(account)
+    with db() as connection:
+        devices = connection.execute(
+            "SELECT * FROM devices WHERE account_id=? ORDER BY created_at,rowid", (account["id"],)
+        ).fetchall()
+        profile = connection.execute(
+            "SELECT subscription_expires_at,email,email_verified_at,pending_email,password_hash FROM accounts WHERE id=?", (account["id"],)
+        ).fetchone()
+        expiry = profile["subscription_expires_at"]
+    payloads = []
+    for device in devices:
+        endpoint_host = awg_endpoint_host(account["id"])
+        try:
+            subscription = xui_subscription(device["xui_email"], "", device["display_name"], account["id"])
+        except Exception as error:
+            print(f"3x-ui device lookup failed: {type(error).__name__}", flush=True)
+            subscription = None
+        item = {"id": device["id"], "name": device["display_name"], "clientId": device["xui_email"],
+                "status": "unavailable", "expiresAt": int(expiry or 0), "config": "", "vpnLink": "",
+                "endpointHost": endpoint_host}
+        if subscription:
+            item.update({key: subscription.get(key) for key in ("status", "expiresAt", "config", "vpnLink")})
+            item["id"] = device["id"]
+            item["name"] = device["display_name"]
+            item["clientId"] = device["xui_email"]
+        payloads.append(item)
+    with db() as connection:
+        telegram = connection.execute("SELECT telegram_id FROM telegram_links WHERE account_id=?", (account["id"],)).fetchone()
+    return {"hasPassword": bool(profile["password_hash"]), "telegramId": telegram["telegram_id"] if telegram else None, "id": account["id"], "username": account["username"], "status": account["status"],
+            "createdAt": account["created_at"], "subscriptionExpiresAt": int(expiry or 0),
+            "email": profile["email"] or "", "emailVerified": bool(profile["email_verified_at"]),
+            "pendingEmail": profile["pending_email"] or "",
+            "deviceLimit": MAX_DEVICES, "devices": payloads, "subscriptions": payloads}
+
+def send_due_subscription_notifications():
+    if not email_is_configured():
+        return
+    now = int(time.time())
+    with db() as connection:
+        accounts = connection.execute(
+            "SELECT id,email,subscription_expires_at FROM accounts WHERE status='active' AND email_verified_at IS NOT NULL AND email IS NOT NULL AND subscription_expires_at>0"
+        ).fetchall()
+    for account in accounts:
+        expiry = int(account["subscription_expires_at"] or 0)
+        remaining = expiry - now
+        if 48 * 3600 < remaining <= 72 * 3600:
+            kind, subject, message = "3_days", "Подписка TopVPN закончится через 3 дня", "Подписка TopVPN закончится через 3 дня. Продлить её можно в личном кабинете: " + PUBLIC_ACCOUNT_URL
+        elif 0 < remaining <= 24 * 3600:
+            kind, subject, message = "1_day", "Подписка TopVPN закончится завтра", "Подписка TopVPN закончится менее чем через сутки. Продлить её можно в личном кабинете: " + PUBLIC_ACCOUNT_URL
+        elif -24 * 3600 < remaining <= 0:
+            kind, subject, message = "expired", "Срок подписки TopVPN истёк", "Срок подписки TopVPN истёк. Продлить её можно в личном кабинете: " + PUBLIC_ACCOUNT_URL
+        else:
+            continue
+        with db() as connection:
+            connection.execute(
+                "INSERT OR IGNORE INTO email_notifications(account_id,notification_type,subscription_expires_at,status,updated_at) VALUES(?,?,?,'pending',?)",
+                (account["id"], kind, expiry, now),
+            )
+            event = connection.execute(
+                "SELECT id,status,updated_at FROM email_notifications WHERE account_id=? AND notification_type=? AND subscription_expires_at=?",
+                (account["id"], kind, expiry),
+            ).fetchone()
+            if event["status"] == "sent" or (event["status"] == "failed" and now - int(event["updated_at"]) < 3600):
+                continue
+        if send_email(account["email"], subject, message):
+            with db() as connection:
+                connection.execute("UPDATE email_notifications SET status='sent',updated_at=? WHERE id=?", (now,event["id"]))
+        else:
+            with db() as connection:
+                connection.execute("UPDATE email_notifications SET status='failed',updated_at=? WHERE id=?", (now,event["id"]))
+
+def add_months(timestamp, months):
+    value = datetime.fromtimestamp(timestamp, timezone.utc)
+    target = value.month - 1 + months
+    year, month = value.year + target // 12, target % 12 + 1
+    day = min(value.day, calendar.monthrange(year, month)[1])
+    return int(value.replace(year=year, month=month, day=day).timestamp())
+
+def xui_request(method, path, payload=None, allow_missing=False):
+    if not XUI_API_TOKEN:
+        raise RuntimeError("3x-ui is not configured")
+    request = urllib.request.Request(
+        XUI_BASE_URL.rstrip("/") + path,
+        data=json.dumps(payload).encode() if payload is not None else None,
+        method=method,
+        headers={"Authorization": "Bearer " + XUI_API_TOKEN, "Content-Type": "application/json", "Accept": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(request, timeout=20) as response:
+            result = json.loads(response.read())
+    except urllib.error.HTTPError as error:
+        if allow_missing and error.code == 404:
+            return None
+        raise
+    if not isinstance(result, dict) or not result.get("success"):
+        if allow_missing:
+            return None
+        raise RuntimeError(str(result.get("msg", "3x-ui request failed")) if isinstance(result, dict) else "3x-ui request failed")
+    return result.get("obj")
+
+
+def xui_get_client(email):
+    return xui_request("GET", "/panel/api/clients/get/" + urllib.parse.quote(email, safe=""), allow_missing=True)
+
+
+def decode_vpn_link_payload(link):
+    if not isinstance(link, str) or not link.startswith("vpn://"):
+        return ""
+    encoded = link[6:]
+    try:
+        return base64.urlsafe_b64decode(encoded + "=" * ((4 - len(encoded) % 4) % 4)).decode()
+    except (ValueError, UnicodeDecodeError):
+        return ""
+
+
+def decode_vpn_link(link):
+    payload = decode_vpn_link_payload(link)
+    try:
+        data = json.loads(payload)
+    except (TypeError, ValueError):
+        return payload
+    if isinstance(data, dict):
+        for container in data.get("containers", []):
+            awg = container.get("awg") if isinstance(container, dict) else None
+            last_config = awg.get("last_config") if isinstance(awg, dict) else None
+            if isinstance(last_config, str):
+                try:
+                    nested = json.loads(last_config)
+                    if isinstance(nested, dict) and isinstance(nested.get("config"), str):
+                        return nested["config"]
+                except (TypeError, ValueError):
+                    pass
+                if last_config.lstrip().startswith("[Interface]"):
+                    return last_config
+    return payload
+
+
+def valid_endpoint_hostname(host):
+    return bool(host and len(host) <= 253 and re.fullmatch(
+        r"(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)(?:\.(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?))*",
+        host))
+
+
+def awg_endpoint_host(account_id):
+    """Select one endpoint consistently per account so all its devices stay together."""
+    if not AWG_ENDPOINT_HOSTS:
+        return ""
+    hosts = tuple(host for host in AWG_ENDPOINT_HOSTS if valid_endpoint_hostname(host))
+    if not hosts:
+        return ""
+    if not account_id or len(hosts) == 1:
+        return hosts[0]
+    # Rendezvous hashing limits reassignment when a hostname is added later.
+    return max(hosts, key=lambda host: hashlib.sha256(
+        (str(account_id) + ":" + host).encode("utf-8")).digest())
+
+
+def replace_awg_endpoint(config, endpoint_host):
+    if not endpoint_host:
+        return config
+    if not valid_endpoint_hostname(endpoint_host):
+        return config
+    match = re.search(r"(?m)^\s*Endpoint\s*=\s*(.+?)\s*$", config)
+    if not match:
+        return config
+    _old_host, separator, port = match.group(1).rpartition(":")
+    if not separator or not port.isdigit() or not 1 <= int(port) <= 65535:
+        return config
+    return config[:match.start()] + f"Endpoint = {endpoint_host}:{port}" + config[match.end():]
+
+
+def named_amnezia_link(link, name, endpoint_host=None):
+    named_links_enabled = os.environ.get("TOPVPN_NAMED_VPN_LINK", "true").lower() in ("1", "true", "yes")
+    if not named_links_enabled and not endpoint_host:
+        return link
+    raw_payload = decode_vpn_link_payload(link)
+    try:
+        outer = json.loads(raw_payload)
+    except (TypeError, ValueError):
+        outer = None
+    if isinstance(outer, dict) and isinstance(outer.get("containers"), list):
+        if name:
+            outer["description"] = name
+        if endpoint_host and valid_endpoint_hostname(endpoint_host):
+            outer["hostName"] = endpoint_host
+            for container in outer["containers"]:
+                awg = container.get("awg") if isinstance(container, dict) else None
+                if not isinstance(awg, dict):
+                    continue
+                last_config = awg.get("last_config")
+                if not isinstance(last_config, str):
+                    continue
+                try:
+                    nested = json.loads(last_config)
+                except (TypeError, ValueError):
+                    nested = None
+                if isinstance(nested, dict):
+                    if isinstance(nested.get("config"), str):
+                        nested["config"] = replace_awg_endpoint(nested["config"], endpoint_host)
+                    if "hostName" in nested:
+                        nested["hostName"] = endpoint_host
+                    awg["last_config"] = json.dumps(nested, ensure_ascii=False, separators=(",", ":"))
+                else:
+                    awg["last_config"] = replace_awg_endpoint(last_config, endpoint_host)
+        return "vpn://" + base64.urlsafe_b64encode(
+            json.dumps(outer, ensure_ascii=False, separators=(",", ":")).encode()
+        ).decode().rstrip("=")
+    config = decode_vpn_link(link)
+    config = replace_awg_endpoint(config, endpoint_host)
+    values = {}
+    for line in config.splitlines():
+        line = line.strip()
+        if line and not line.startswith(("#", ";", "[")) and "=" in line:
+            key, value = line.split("=", 1)
+            values[key.strip()] = value.strip()
+    endpoint = values.get("Endpoint", "")
+    try:
+        host, port = endpoint.rsplit(":", 1)
+        host = host.strip("[]")
+        port = int(port)
+        if not host or not 1 <= port <= 65535 or not all(values.get(k) for k in ("PrivateKey", "PublicKey", "Address")):
+            return link
+        client = {"config": config, "hostName": host, "port": port,
+                  "client_priv_key": values["PrivateKey"], "server_pub_key": values["PublicKey"],
+                  "client_ip": values["Address"],
+                  "allowed_ips": [x.strip() for x in values.get("AllowedIPs", "").split(",") if x.strip()]}
+        for source, dest in (("MTU", "mtu"), ("PersistentKeepalive", "persistent_keep_alive"), ("PresharedKey", "psk_key")):
+            if values.get(source):
+                client[dest] = values[source]
+        for key in ("Jc", "Jmin", "Jmax", "S1", "S2", "S3", "S4", "H1", "H2", "H3", "H4", "I1", "I2", "I3", "I4", "I5", "HeaderProtectionKey", "ContentPaddingAddition", "RekeyAfterTime", "RekeyTimeout", "RejectAfterTime", "KeepaliveTimeout", "MaxHandshakeAttempts", "RandomTrailers", "DisableCookies"):
+            if values.get(key):
+                client[key] = values[key]
+        dns = [x.strip() for x in values.get("DNS", "").split(",") if x.strip()]
+        data = {"description": name or "TopVPN", "hostName": host, "defaultContainer": "amnezia-awg",
+                "containers": [{"container": "amnezia-awg", "awg": {"last_config": json.dumps(client, ensure_ascii=False), "isThirdPartyConfig": True, "port": str(port), "transport_proto": "udp"}}]}
+        if dns:
+            data["dns1"] = dns[0]
+        if len(dns) > 1:
+            data["dns2"] = dns[1]
+        return "vpn://" + base64.urlsafe_b64encode(json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode()).decode().rstrip("=")
+    except (ValueError, TypeError):
+        return link
+
+
+def xui_subscription(email, platform="", name="", account_id=None):
+    record = xui_get_client(email)
+    if not record:
+        return None
+    client = record.get("client", record)
+    links = xui_request("GET", "/panel/api/clients/links/" + urllib.parse.quote(email, safe="")) or []
+    vpn_link = next((value for value in links if isinstance(value, str) and value.startswith("vpn://")), "")
+    expiry_ms = int(client.get("expiryTime") or 0)
+    active = bool(client.get("enable", True)) and (expiry_ms == 0 or expiry_ms > int(time.time() * 1000))
+    endpoint_host = awg_endpoint_host(account_id)
+    config = replace_awg_endpoint(decode_vpn_link(vpn_link), endpoint_host)
+    return {"id": str(client.get("id") or email), "status": "active" if active else "inactive",
+            "expiresAt": expiry_ms // 1000, "platform": platform,
+            "config": config, "vpnLink": named_amnezia_link(vpn_link, name, endpoint_host)
+            if name or endpoint_host else vpn_link}
+
+
+def normalize_xui_client(client):
+    client = dict(client)
+    if "id" in client:
+        client["id"] = str(client["id"])
+    if isinstance(client.get("allowedIPs"), str):
+        client["allowedIPs"] = [value.strip() for value in client["allowedIPs"].split(",") if value.strip()]
+    client.pop("createdAt", None)
+    client.pop("updatedAt", None)
+    client.pop("reverse", None)
+    return client
+
+
+def update_xui_client(email, **changes):
+    record = xui_get_client(email)
+    if not record:
+        return False
+    client = normalize_xui_client(record.get("client", record))
+    client.update(changes)
+    xui_request("POST", "/panel/api/clients/update/" + urllib.parse.quote(email, safe=""), client)
+    return True
+
+
+def ensure_legacy_device(account):
+    with db() as connection:
+        found = connection.execute("SELECT 1 FROM devices WHERE account_id=? LIMIT 1", (account["id"],)).fetchone()
+    if found:
+        return
+    try:
+        record = xui_get_client(account["username"])
+    except Exception:
+        return
+    if not record:
+        return
+    client = record.get("client", record)
+    expiry = int(client.get("expiryTime") or 0) // 1000
+    now = int(time.time())
+    try:
+        with db() as connection:
+            connection.execute(
+                "INSERT INTO devices(id,account_id,xui_email,display_name,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                (str(uuid.uuid4()), account["id"], account["username"], "Основное подключение", now, now),
+            )
+            if expiry:
+                connection.execute(
+                    "UPDATE accounts SET subscription_expires_at=MAX(subscription_expires_at,?) WHERE id=?",
+                    (expiry, account["id"]),
+                )
+    except sqlite3.IntegrityError:
+        pass
+
+
+def new_xui_client(email, account_id, expiry_ms, display_name="Основное подключение"):
+    endpoint_host = awg_endpoint_host(account_id)
+    comment = f"TopVPN · {display_name} · {account_id}"
+    if endpoint_host:
+        comment += f" · {endpoint_host}"
+    return {
+        "email": email, "subId": secrets.token_hex(8), "totalGB": 0,
+        "expiryTime": expiry_ms, "limitIp": 0, "limitHwid": 0, "tgId": 0,
+        "comment": comment, "enable": True,
+        "reset": 0, "resetDay": 0, "resetMax": 0, "security": "",
+        "trafficReset": "never", "trafficResetDay": 1,
+    }
+
+
+def fulfill_payment(payment_id):
+    with FINALIZE_LOCK, DEVICES_LOCK:
+        with db() as connection:
+            payment = connection.execute("SELECT * FROM payments WHERE id=?", (payment_id,)).fetchone()
+            if not payment or payment["status"] != "paid" or payment["fulfilled_at"]:
+                if payment and payment["fulfilled_at"]:
+                    record_referral_commission(connection, payment_id, int(time.time()))
+                return bool(payment and payment["fulfilled_at"])
+            account = connection.execute("SELECT * FROM accounts WHERE id=?", (payment["account_id"],)).fetchone()
+        try:
+            now = int(time.time())
+            ensure_legacy_device(account)
+            with db() as connection:
+                current_expiry = int(connection.execute(
+                    "SELECT subscription_expires_at FROM accounts WHERE id=?", (account["id"],)
+                ).fetchone()[0] or 0)
+                devices = connection.execute(
+                    "SELECT * FROM devices WHERE account_id=? ORDER BY created_at,rowid", (account["id"],)
+                ).fetchall()
+            expiry = add_months(max(now, current_expiry), payment["months"])
+            expiry_ms = expiry * 1000
+            if not devices:
+                display_name = normalize_device_name(payment["device_name"] or "") or "Основное подключение"
+                email = account["username"]
+                existing = xui_get_client(email)
+                if existing:
+                    update_xui_client(email, expiryTime=expiry_ms, enable=True,
+                                      comment=f"TopVPN · {display_name} · {account['id']}")
+                else:
+                    xui_request("POST", "/panel/api/clients/add", {
+                        "client": new_xui_client(email, account["id"], expiry_ms, display_name),
+                        "inboundIds": [XUI_INBOUND_ID],
+                    })
+                with db() as connection:
+                    connection.execute(
+                        "INSERT INTO devices(id,account_id,xui_email,display_name,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                        (str(uuid.uuid4()), account["id"], email, display_name, now, now),
+                    )
+                devices = [{"xui_email": email}]
+            else:
+                for device in devices:
+                    email = device["xui_email"]
+                    if not update_xui_client(email, expiryTime=expiry_ms, enable=True):
+                        xui_request("POST", "/panel/api/clients/add", {
+                            "client": new_xui_client(email, account["id"], expiry_ms, device["display_name"]),
+                            "inboundIds": [XUI_INBOUND_ID],
+                        })
+            for device in devices:
+                if not xui_subscription(device["xui_email"]):
+                    raise RuntimeError("3x-ui client verification failed")
+            with db() as connection:
+                connection.execute("UPDATE accounts SET subscription_expires_at=?,updated_at=? WHERE id=?", (expiry,now,account["id"]))
+                connection.execute("UPDATE payments SET fulfilled_at=?,fulfillment_error=NULL,updated_at=? WHERE id=?", (now,now,payment_id))
+                record_referral_commission(connection, payment_id, now)
+            return True
+        except Exception as error:
+            print(f"3x-ui payment fulfillment failed: {type(error).__name__}", flush=True)
+            with db() as connection:
+                connection.execute("UPDATE payments SET fulfillment_error=?,updated_at=? WHERE id=?", (type(error).__name__,int(time.time()),payment_id))
+            return False
+
+def reconcile_account(account_id):
+    with db() as connection:
+        ids = [row[0] for row in connection.execute("SELECT id FROM payments WHERE account_id=? AND status='paid' AND fulfilled_at IS NULL", (account_id,))]
+    for payment_id in ids:
+        fulfill_payment(payment_id)
+
+def google_play_account_hash(account_id):
+    """Stable obfuscated identifier passed to Play and checked on verification."""
+    return hashlib.sha256(account_id.encode("utf-8")).hexdigest()
+
+def google_play_access_token():
+    global GOOGLE_PLAY_TOKEN, GOOGLE_PLAY_TOKEN_EXPIRES
+    with GOOGLE_PLAY_TOKEN_LOCK:
+        if GOOGLE_PLAY_TOKEN and GOOGLE_PLAY_TOKEN_EXPIRES > time.time() + 60:
+            return GOOGLE_PLAY_TOKEN
+        if not GOOGLE_PLAY_SERVICE_ACCOUNT_FILE:
+            raise RuntimeError("Google Play service account is not configured")
+        with open(GOOGLE_PLAY_SERVICE_ACCOUNT_FILE, "r", encoding="utf-8") as stream:
+            service = json.load(stream)
+        email = service.get("client_email", "")
+        private_key = service.get("private_key", "")
+        token_uri = service.get("token_uri", "https://oauth2.googleapis.com/token")
+        if not email or not private_key or urlsplit(token_uri).scheme != "https" or urlsplit(token_uri).hostname != "oauth2.googleapis.com":
+            raise RuntimeError("Invalid Google Play service account configuration")
+        now = int(time.time())
+        b64 = lambda value: base64.urlsafe_b64encode(value).rstrip(b"=").decode("ascii")
+        header = b64(json.dumps({"alg":"RS256","typ":"JWT"}, separators=(",", ":")).encode())
+        claims = b64(json.dumps({"iss":email,"scope":"https://www.googleapis.com/auth/androidpublisher",
+                                 "aud":token_uri,"iat":now,"exp":now+3600}, separators=(",", ":")).encode())
+        unsigned = f"{header}.{claims}".encode("ascii")
+        with tempfile.NamedTemporaryFile("w", encoding="utf-8") as key_file:
+            os.chmod(key_file.name, 0o600)
+            key_file.write(private_key)
+            key_file.flush()
+            signed = subprocess.run(["openssl", "dgst", "-sha256", "-sign", key_file.name],
+                                    input=unsigned, stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, timeout=10).stdout
+        assertion = unsigned.decode("ascii") + "." + b64(signed)
+        request = urllib.request.Request(token_uri, data=urlencode({
+            "grant_type":"urn:ietf:params:oauth:grant-type:jwt-bearer", "assertion":assertion
+        }).encode("ascii"), headers={"Content-Type":"application/x-www-form-urlencoded"})
+        with urllib.request.urlopen(request, timeout=20) as response:
+            token = json.loads(response.read())
+        GOOGLE_PLAY_TOKEN = str(token["access_token"])
+        GOOGLE_PLAY_TOKEN_EXPIRES = time.time() + int(token.get("expires_in", 3600))
+        return GOOGLE_PLAY_TOKEN
+
+def google_play_subscription(purchase_token):
+    access_token = google_play_access_token()
+    url = ("https://androidpublisher.googleapis.com/androidpublisher/v3/applications/"
+           f"{quote(GOOGLE_PLAY_PACKAGE_NAME, safe='')}/purchases/subscriptionsv2/tokens/{quote(purchase_token, safe='')}")
+    request = urllib.request.Request(url, headers={"Authorization":"Bearer " + access_token, "Accept":"application/json"})
+    with urllib.request.urlopen(request, timeout=20) as response:
+        result = json.loads(response.read())
+    if not isinstance(result, dict):
+        raise RuntimeError("Unexpected Google Play response")
+    return result
+
+def google_play_expiry_timestamp(value):
+    if not isinstance(value, str):
+        return 0
+    try:
+        return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp())
+    except (ValueError, OverflowError):
+        return 0
+
+def rollypay_request(method, path, payload=None):
+    if not ROLLYPAY_API_KEY or not ROLLYPAY_TERMINAL_ID:
+        raise RuntimeError("RollyPay is not configured")
+    request = urllib.request.Request(
+        f"{ROLLYPAY_API_URL.rstrip('/')}/{path.lstrip('/')}",
+        data=json.dumps(payload).encode() if payload is not None else None,
+        method=method,
+        headers={"X-API-Key": ROLLYPAY_API_KEY, "X-Nonce": str(uuid.uuid4()),
+                 "Content-Type": "application/json", "Accept": "application/json"})
+    with urllib.request.urlopen(request, timeout=20) as response:
+        result = json.loads(response.read())
+    if not isinstance(result, dict):
+        raise RuntimeError("Unexpected RollyPay response")
+    return result
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "TopVPNAccount/2"
+
+    def log_message(self, fmt, *args):
+        print(f"{self.address_string()} - {fmt % args}", flush=True)
+
+    def _origin_allowed(self):
+        origin = self.headers.get("Origin", "")
+        return not origin or origin.rstrip("/") in ALLOWED_ORIGINS
+
+    def _headers(self, status):
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        origin = self.headers.get("Origin", "")
+        if origin.rstrip("/") in ALLOWED_ORIGINS:
+            self.send_header("Access-Control-Allow-Origin", origin)
+            self.send_header("Vary", "Origin")
+        self.end_headers()
+
+    def _json(self, status, payload):
+        self._headers(status)
+        self.wfile.write(json.dumps(payload, ensure_ascii=False).encode())
+
+    def _read_json(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            return None
+        if length < 0 or length > 16384:
+            return None
+        try:
+            value = json.loads(self.rfile.read(length) or b"{}")
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return None
+        return value if isinstance(value, dict) else None
+
+    def _bearer(self):
+        value = self.headers.get("Authorization", "")
+        return value[7:].strip() if value.startswith("Bearer ") else ""
+
+    def _bot_authorized(self):
+        value = self.headers.get("Authorization", "")
+        return bool(BOT_API_TOKEN and value.startswith("Bot ") and
+                    hmac.compare_digest(value[4:], BOT_API_TOKEN) and
+                    self.client_address[0] in {"127.0.0.1", "::1", "10.20.0.2"})
+
+    def _account(self):
+        if self._bot_authorized():
+            path = urlsplit(self.path).path
+            if path not in ("/v1/account", "/v1/devices", "/v1/payments", "/v1/payments/quote", "/v1/internal/telegram/register-link") and not path.startswith(("/v1/devices/", "/v1/payments/")):
+                return None
+            try:
+                telegram_id = int(self.headers.get("X-TopVPN-Telegram-Id", "0"))
+            except ValueError:
+                return None
+            with db() as connection:
+                return connection.execute("SELECT a.id,a.username,a.status,a.created_at,a.password_hash FROM accounts a JOIN telegram_links t ON t.account_id=a.id WHERE t.telegram_id=?", (telegram_id,)).fetchone()
+        token = self._bearer()
+        if len(token) < 32 or len(token) > 256:
+            return None
+        with db() as connection:
+            return connection.execute("SELECT id,username,status,created_at,password_hash FROM accounts WHERE token_hash=?", (token_digest(token),)).fetchone()
+
+    def _support_admin(self):
+        token = self._bearer()
+        return bool(SUPPORT_ADMIN_TOKEN and token and hmac.compare_digest(token, SUPPORT_ADMIN_TOKEN))
+
+    def _email_usage_admin(self):
+        token = self._bearer()
+        if not EMAIL_STATS_TOKEN:
+            self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "email_stats_not_configured"}); return
+        if not token or not hmac.compare_digest(token, EMAIL_STATS_TOKEN):
+            self._json(HTTPStatus.UNAUTHORIZED, {"error": "invalid_admin_token"}); return
+        now = datetime.now(timezone.utc)
+        day_period = "day:" + now.strftime("%Y-%m-%d")
+        month_period = "month:" + now.strftime("%Y-%m")
+        with db() as connection:
+            rows = connection.execute(
+                "SELECT period,attempts FROM email_send_usage WHERE period IN (?,?)",
+                (day_period, month_period),
+            ).fetchall()
+        attempts = {row["period"]: int(row["attempts"]) for row in rows}
+        self._json(HTTPStatus.OK, {
+            "day": {"period": day_period[4:], "attempts": attempts.get(day_period, 0), "limit": 100},
+            "month": {"period": month_period[6:], "attempts": attempts.get(month_period, 0), "limit": 3000},
+        })
+
+    def _support_guest_token(self):
+        value = self.headers.get("X-Support-Token", "").strip()
+        return value if 32 <= len(value) <= 256 else ""
+
+    def _ticket_access(self, ticket_id):
+        account = self._account()
+        guest_token = self._support_guest_token()
+        with db() as connection:
+            ticket = connection.execute("SELECT * FROM support_tickets WHERE id=?", (ticket_id,)).fetchone()
+        if ticket is None:
+            return None
+        if account is not None and ticket["account_id"] == account["id"]:
+            return ticket
+        if guest_token and ticket["guest_token_hash"] and hmac.compare_digest(token_digest(guest_token), ticket["guest_token_hash"]):
+            return ticket
+        return None
+
+    def _ticket_payload(self, ticket, include_contact=False):
+        with db() as connection:
+            messages = connection.execute(
+                "SELECT id,author,body,created_at FROM support_messages WHERE ticket_id=? ORDER BY id", (ticket["id"],)
+            ).fetchall()
+        result = {
+            "id": ticket["id"], "subject": ticket["subject"], "status": ticket["status"],
+            "displayName": ticket["display_name"], "createdAt": ticket["created_at"],
+            "updatedAt": ticket["updated_at"],
+            "messages": [{"id": row["id"], "author": row["author"], "body": row["body"], "createdAt": row["created_at"]} for row in messages],
+        }
+        if include_contact:
+            result["email"] = ticket["email"] or ""
+            result["accountId"] = ticket["account_id"] or ""
+        return result
+
+    def do_OPTIONS(self):
+        if not self._origin_allowed():
+            self._json(HTTPStatus.FORBIDDEN, {"error": "origin_not_allowed"}); return
+        self.send_response(HTTPStatus.NO_CONTENT)
+        origin = self.headers.get("Origin", "").rstrip("/")
+        self.send_header("Access-Control-Allow-Origin", origin)
+        self.send_header("Access-Control-Allow-Methods", "GET, POST, PATCH, DELETE, OPTIONS")
+        self.send_header("Access-Control-Allow-Headers", "Authorization, Content-Type, X-Support-Token")
+        self.send_header("Access-Control-Max-Age", "600")
+        self.send_header("Vary", "Origin")
+        self.end_headers()
+
+    def do_GET(self):
+        if not self._origin_allowed():
+            self._json(HTTPStatus.FORBIDDEN, {"error": "origin_not_allowed"}); return
+        path = urlsplit(self.path).path
+        if path == "/health":
+            self._json(HTTPStatus.OK, {"ok": True, "payments": bool(ROLLYPAY_API_KEY and ROLLYPAY_TERMINAL_ID), "test": ROLLYPAY_TEST_MODE}); return
+        if path.startswith("/v1/usernames/") and path.endswith("/availability"):
+            username = normalize_username(unquote(path[len("/v1/usernames/"):-len("/availability")]).strip("/"))
+            error = username_error(username)
+            if error:
+                self._json(HTTPStatus.OK, {"username": username, "available": False, "reason": error}); return
+            with db() as connection:
+                exists = connection.execute("SELECT 1 FROM accounts WHERE username=? COLLATE NOCASE", (username,)).fetchone()
+            self._json(HTTPStatus.OK, {"username": username, "available": not bool(exists)}); return
+        if path == "/v1/account":
+            account = self._account()
+            if account is None:
+                self._json(HTTPStatus.UNAUTHORIZED, {"error": "invalid_token"}); return
+            reconcile_account(account["id"])
+            self._json(HTTPStatus.OK, {"account": account_payload(account)}); return
+        if path == "/v1/partner":
+            self._partner_get(); return
+        if path == "/v1/admin/partners":
+            self._partners_admin_list(); return
+        if path.startswith("/v1/admin/partners/"):
+            self._partner_admin_get(path[len("/v1/admin/partners/"):].strip("/")); return
+        if path == "/v1/admin/email/usage":
+            self._email_usage_admin(); return
+        if path == "/v1/support/tickets":
+            self._support_list(); return
+        if path.startswith("/v1/support/tickets/"):
+            self._support_get(path[len("/v1/support/tickets/"):].strip("/")); return
+        if path == "/v1/admin/support/tickets":
+            self._support_admin_list(); return
+        if path.startswith("/v1/admin/support/tickets/"):
+            self._support_admin_get(path[len("/v1/admin/support/tickets/"):].strip("/")); return
+        if path.startswith("/v1/payments/"):
+            self._payment_status(path.rsplit("/", 1)[-1]); return
+        self._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+
+    def do_POST(self):
+        if not self._origin_allowed():
+            self._json(HTTPStatus.FORBIDDEN, {"error": "origin_not_allowed"}); return
+        path = urlsplit(self.path).path
+        if path == "/v1/accounts": self._create_account()
+        elif path == "/v1/sessions": self._create_session()
+        elif path == "/v1/payments/quote": self._payment_quote()
+        elif path == "/v1/google-play/purchases": self._google_play_purchase()
+        elif path == "/v1/admin/partners": self._partner_admin_create()
+        elif path.startswith("/v1/admin/partners/") and path.endswith("/payouts"):
+            self._partner_admin_payout(path[len("/v1/admin/partners/"):-len("/payouts")].strip("/"))
+        elif path == "/v1/payments": self._create_payment()
+        elif path == "/v1/devices":
+            with DEVICES_LOCK: self._device_create()
+        elif path == "/v1/account/telegram/link-code": self._telegram_code()
+        elif path == "/v1/account/telegram/unlink": self._telegram_unlink()
+        elif path == "/v1/internal/telegram/link": self._telegram_bind()
+        elif path == "/v1/internal/telegram/create": self._telegram_create_guest()
+        elif path == "/v1/internal/telegram/register-link": self._telegram_register_link()
+        elif path == "/v1/telegram/register": self._telegram_register()
+        elif path == "/v1/account/email/verification": self._request_email_verification()
+        elif path == "/v1/account/email/verification/confirm": self._confirm_email_verification()
+        elif path == "/v1/account/password/reset": self._request_password_reset()
+        elif path == "/v1/account/password/reset/confirm": self._confirm_password_reset()
+        elif path == "/v1/support/tickets": self._support_create()
+        elif path.startswith("/v1/support/tickets/") and path.endswith("/messages"):
+            self._support_reply(path[len("/v1/support/tickets/"):-len("/messages")].strip("/"))
+        elif path.startswith("/v1/admin/support/tickets/") and path.endswith("/messages"):
+            self._support_admin_reply(path[len("/v1/admin/support/tickets/"):-len("/messages")].strip("/"))
+        else: self._json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
+
+    def _telegram_create_guest(self):
+        payload = self._read_json() or {}
+        if not self._bot_authorized():
+            self._json(401, {"error":"invalid_bot_token"}); return
+        tid = payload.get("telegramId")
+        if type(tid) is not int or not 0 < tid < 2**63:
+            self._json(422, {"error":"invalid_telegram_id"}); return
+        now = int(time.time())
+        with db() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            existing = connection.execute("SELECT account_id FROM telegram_links WHERE telegram_id=?", (tid,)).fetchone()
+            if existing:
+                self._json(200, {"created":False}); return
+            account_id = str(uuid.uuid4())
+            username = "tg_" + secrets.token_hex(8)
+            connection.execute("INSERT INTO accounts(id,username,token_hash,status,created_at,updated_at) VALUES(?,?,?,?,?,?)", (account_id,username,token_digest(secrets.token_urlsafe(32)),"active",now,now))
+            connection.execute("INSERT INTO telegram_links VALUES(?,?,?)", (tid,account_id,now))
+        self._json(201, {"created":True})
+
+    def _telegram_register_link(self):
+        self._read_json()
+        if not self._bot_authorized():
+            self._json(401, {"error":"invalid_bot_token"}); return
+        account = self._account()
+        if account is None:
+            self._json(401, {"error":"invalid_token"}); return
+        if account["password_hash"]:
+            self._json(409, {"error":"already_registered", "message":"Для этого аккаунта уже заданы логин и пароль"}); return
+        now = int(time.time())
+        token = secrets.token_urlsafe(32)
+        with db() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            connection.execute("DELETE FROM telegram_registration_codes WHERE account_id=? OR expires_at<=?", (account["id"],now))
+            connection.execute("INSERT INTO telegram_registration_codes VALUES(?,?,?,?)", (token_digest(token),account["id"],now,now+600))
+        self._json(200, {"url": PUBLIC_ACCOUNT_URL + "#telegram_register=" + token, "expiresAt":now+600})
+
+    def _telegram_register(self):
+        payload = self._read_json() or {}
+        token = payload.get("token")
+        username = normalize_username(payload.get("username"))
+        password = payload.get("password")
+        error = username_error(username) or password_error(password)
+        if error or not isinstance(token,str) or not 32 <= len(token) <= 128:
+            self._json(422, {"error":"invalid_credentials","message":error or "Ссылка недействительна"}); return
+        now = int(time.time())
+        salt = secrets.token_hex(16)
+        hashed_password = password_digest(password,salt)
+        session = secrets.token_urlsafe(32)
+        try:
+            with db() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                row = connection.execute("SELECT c.account_id,a.password_hash FROM telegram_registration_codes c JOIN accounts a ON a.id=c.account_id WHERE c.token_hash=? AND c.expires_at>?", (token_digest(token),now)).fetchone()
+                if not row or row["password_hash"]:
+                    self._json(410, {"error":"link_expired","message":"Ссылка истекла или уже использована. Запросите новую в боте"}); return
+                if connection.execute("SELECT 1 FROM accounts WHERE username=? COLLATE NOCASE AND id<>?", (username,row["account_id"])).fetchone():
+                    self._json(409, {"error":"username_taken","message":"Имя уже занято"}); return
+                connection.execute("UPDATE accounts SET username=?,password_salt=?,password_hash=?,token_hash=?,updated_at=? WHERE id=?", (username,salt,hashed_password,token_digest(session),now,row["account_id"]))
+                connection.execute("DELETE FROM telegram_registration_codes WHERE account_id=?", (row["account_id"],))
+        except sqlite3.IntegrityError:
+            self._json(409, {"error":"username_taken","message":"Имя уже занято"}); return
+        self._json(200, {"token":session})
+
+    def _telegram_code(self):
+        self._read_json()
+        account = self._account()
+        if account is None:
+            self._json(401, {"error":"invalid_token"}); return
+        now = int(time.time())
+        code = secrets.token_urlsafe(24)
+        with db() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            previous = connection.execute("SELECT created_at FROM telegram_link_codes WHERE account_id=?", (account["id"],)).fetchone()
+            if previous and now - previous[0] < 30:
+                self._json(429, {"error":"rate_limited","message":"Подождите 30 секунд перед созданием новой ссылки"}); return
+            connection.execute("DELETE FROM telegram_link_codes WHERE account_id=? OR expires_at<=?", (account["id"],now))
+            connection.execute("INSERT INTO telegram_link_codes VALUES(?,?,?,?)", (token_digest(code),account["id"],now+600,now))
+        self._json(200, {"url":"https://t.me/GetTopVPN_bot?start=link_"+code,"expiresAt":now+600})
+
+    def _telegram_bind(self):
+        payload = self._read_json() or {}
+        if not self._bot_authorized():
+            self._json(401, {"error":"invalid_bot_token"}); return
+        code = payload.get("code", "")
+        tid = payload.get("telegramId")
+        if not isinstance(code,str) or not 20 <= len(code) <= 64 or type(tid) is not int or not 0 < tid < 2**63:
+            self._json(422, {"error":"invalid_link"}); return
+        now = int(time.time())
+        with db() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute("SELECT account_id FROM telegram_link_codes WHERE code_hash=? AND expires_at>?", (token_digest(code),now)).fetchone()
+            if not row:
+                self._json(410, {"error":"link_expired","message":"Ссылка истекла или уже использована. Создайте новую в кабинете"}); return
+            conflict = connection.execute("SELECT 1 FROM telegram_links WHERE (telegram_id=? AND account_id<>?) OR (account_id=? AND telegram_id<>?)", (tid,row[0],row[0],tid)).fetchone()
+            if conflict:
+                self._json(409, {"error":"already_linked","message":"Telegram или кабинет уже привязан. Сначала отключите привязку в кабинете"}); return
+            connection.execute("INSERT OR IGNORE INTO telegram_links VALUES(?,?,?)", (tid,row[0],now))
+            connection.execute("DELETE FROM telegram_link_codes WHERE account_id=?", (row[0],))
+        self._json(200, {"ok":True})
+
+    def _telegram_unlink(self):
+        self._read_json()
+        account = self._account()
+        if account is None:
+            self._json(401, {"error":"invalid_token"}); return
+        with db() as connection:
+            connection.execute("DELETE FROM telegram_links WHERE account_id=?", (account["id"],))
+            connection.execute("DELETE FROM telegram_link_codes WHERE account_id=?", (account["id"],))
+        self._json(200, {"ok":True})
+
+    def _referral_admin(self):
+        token = self._bearer()
+        if not REFERRAL_ADMIN_TOKEN or not token or not hmac.compare_digest(token, REFERRAL_ADMIN_TOKEN):
+            self._json(HTTPStatus.UNAUTHORIZED, {"error":"invalid_admin_token", "message":"Неверный ключ администратора"})
+            return False
+        return True
+
+    def _payment_quote(self):
+        payload = self._read_json()
+        if payload is None:
+            self._json(HTTPStatus.BAD_REQUEST, {"error":"invalid_json"}); return
+        account = self._account()
+        if self._bearer() and not account:
+            self._json(HTTPStatus.UNAUTHORIZED, {"error":"invalid_token"}); return
+        try:
+            months = payload.get("months")
+            if type(months) is not int:
+                raise ReferralError("Выберите тариф")
+            with db() as connection:
+                quote = referral_quote(connection, months, account["id"] if account else None,
+                    payload.get("promoCode") or payload.get("referralCode") or "", explicit=bool(payload.get("promoCode")))
+            quote.pop("partner")
+            self._json(HTTPStatus.OK, {"quote":quote})
+        except ReferralError as error:
+            self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error":"invalid_promo_code", "message":str(error)})
+
+    def _partner_get(self):
+        account = self._account()
+        if not account:
+            self._json(HTTPStatus.UNAUTHORIZED, {"error":"invalid_token"}); return
+        with db() as connection:
+            partner = connection.execute("SELECT * FROM referral_partners WHERE account_id=?", (account["id"],)).fetchone()
+            if not partner:
+                self._json(HTTPStatus.FORBIDDEN, {"error":"partner_required", "message":"Партнёрский кабинет пока не выдан этому аккаунту. Обратитесь в поддержку"}); return
+            result = partner_payload(connection, partner, details=True)
+        self._json(HTTPStatus.OK, {"partner":result})
+
+    def _partners_admin_list(self):
+        if not self._referral_admin():
+            return
+        with db() as connection:
+            partners = []
+            for row in connection.execute("SELECT p.*,a.username FROM referral_partners p JOIN accounts a ON a.id=p.account_id ORDER BY p.created_at DESC,p.rowid DESC"):
+                item = partner_payload(connection, row)
+                item["accountUsername"] = row["username"]
+                partners.append(item)
+        self._json(HTTPStatus.OK, {"partners":partners})
+
+    def _partner_admin_get(self, partner_id):
+        if not self._referral_admin():
+            return
+        with db() as connection:
+            partner = connection.execute("SELECT p.*,a.username FROM referral_partners p JOIN accounts a ON a.id=p.account_id WHERE p.id=?", (partner_id,)).fetchone()
+            if not partner:
+                self._json(HTTPStatus.NOT_FOUND, {"error":"partner_not_found"}); return
+            result = partner_payload(connection, partner, details=True)
+            result["accountUsername"] = partner["username"]
+        self._json(HTTPStatus.OK, {"partner":result})
+
+    def _partner_admin_create(self):
+        if not self._referral_admin():
+            return
+        payload = self._read_json()
+        if payload is None:
+            self._json(HTTPStatus.BAD_REQUEST, {"error":"invalid_json"}); return
+        try:
+            terms = partner_terms(payload)
+            username = normalize_username(payload.get("accountUsername"))
+            if username_error(username):
+                raise ReferralError(username_error(username))
+            code = normalize_referral_code(payload.get("code"))
+            if not code:
+                raise ReferralError("Промокод: 3–32 латинских символа, цифры, дефис или _")
+            now, partner_id, temporary_password = int(time.time()), str(uuid.uuid4()), None
+            # Hash outside the write transaction, even when the account already exists.
+            candidate_password, salt = secrets.token_urlsafe(18), secrets.token_hex(16)
+            candidate_hash = password_digest(candidate_password, salt)
+            with db() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                account = connection.execute("SELECT id FROM accounts WHERE username=? COLLATE NOCASE", (username,)).fetchone()
+                if account:
+                    account_id = account["id"]
+                else:
+                    account_id, temporary_password = str(uuid.uuid4()), candidate_password
+                    connection.execute("INSERT INTO accounts(id,username,token_hash,status,created_at,updated_at,password_salt,password_hash) VALUES(?,?,?,?,?,?,?,?)",
+                        (account_id,username,token_digest(secrets.token_urlsafe(32)),"active",now,now,salt,candidate_hash))
+                connection.execute("""INSERT INTO referral_partners(id,account_id,name,code,commission_percent,discount_percent,commission_months,active,created_at,updated_at)
+                    VALUES(?,?,?,?,?,?,?,?,?,?)""", (partner_id,account_id,terms["name"],code,terms["commission_percent"],terms["discount_percent"],terms["commission_months"],terms["active"],now,now))
+                result = partner_payload(connection, connection.execute("SELECT * FROM referral_partners WHERE id=?", (partner_id,)).fetchone())
+                result["accountUsername"] = username
+            self._json(HTTPStatus.CREATED, {"partner":result,"temporaryPassword":temporary_password})
+        except ReferralError as error:
+            self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error":"invalid_partner", "message":str(error)})
+        except sqlite3.IntegrityError:
+            self._json(HTTPStatus.CONFLICT, {"error":"partner_exists", "message":"Этот аккаунт уже является партнёром или промокод занят"})
+
+    def _partner_admin_update(self, partner_id):
+        if not self._referral_admin():
+            return
+        payload = self._read_json()
+        if payload is None:
+            self._json(HTTPStatus.BAD_REQUEST, {"error":"invalid_json"}); return
+        try:
+            with db() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                partner = connection.execute("SELECT p.*,a.username FROM referral_partners p JOIN accounts a ON a.id=p.account_id WHERE p.id=?", (partner_id,)).fetchone()
+                if not partner:
+                    self._json(HTTPStatus.NOT_FOUND, {"error":"partner_not_found"}); return
+                terms = partner_terms(payload, partner)
+                username = normalize_username(payload.get("accountUsername", partner["username"]))
+                if username_error(username):
+                    raise ReferralError(username_error(username))
+                code = normalize_referral_code(payload.get("code", partner["code"]))
+                if not code:
+                    raise ReferralError("Промокод: 3–32 латинских символа, цифры, дефис или _")
+                account_id = partner["account_id"]
+                collision = connection.execute("SELECT 1 FROM accounts WHERE username=? COLLATE NOCASE AND id<>?", (username, account_id)).fetchone()
+                if collision:
+                    self._json(HTTPStatus.CONFLICT, {"error":"username_taken", "message":"Имя аккаунта уже занято"}); return
+                now = int(time.time())
+                connection.execute("UPDATE accounts SET username=?,updated_at=? WHERE id=?", (username,now,account_id))
+                connection.execute("UPDATE referral_partners SET name=?,code=?,commission_percent=?,discount_percent=?,commission_months=?,active=?,updated_at=? WHERE id=?",
+                    (terms["name"],code,terms["commission_percent"],terms["discount_percent"],terms["commission_months"],terms["active"],now,partner_id))
+                result = partner_payload(connection, connection.execute("SELECT * FROM referral_partners WHERE id=?", (partner_id,)).fetchone())
+                result["accountUsername"] = username
+            self._json(HTTPStatus.OK, {"partner":result})
+        except ReferralError as error:
+            self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error":"invalid_partner", "message":str(error)})
+        except sqlite3.IntegrityError:
+            self._json(HTTPStatus.CONFLICT, {"error":"partner_exists", "message":"Имя аккаунта или промокод уже заняты"})
+
+    def _partner_admin_delete(self, partner_id):
+        if not self._referral_admin():
+            return
+        try:
+            with db() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                partner = connection.execute("SELECT id,account_id FROM referral_partners WHERE id=?", (partner_id,)).fetchone()
+                if not partner:
+                    self._json(HTTPStatus.NOT_FOUND, {"error":"partner_not_found"}); return
+                references = (
+                    ("привлечённые аккаунты", "SELECT count(*) FROM referral_attributions WHERE partner_id=?"),
+                    ("связанные оплаты", "SELECT count(*) FROM payments WHERE referral_partner_id=?"),
+                    ("начисления", "SELECT count(*) FROM referral_commissions WHERE partner_id=?"),
+                    ("выплаты", "SELECT count(*) FROM referral_payouts WHERE partner_id=?"),
+                )
+                used = [label for label, query in references if connection.execute(query, (partner_id,)).fetchone()[0] > 0]
+                if used:
+                    self._json(HTTPStatus.CONFLICT, {
+                        "error":"partner_has_history",
+                        "message":"Нельзя удалить партнёра: есть " + ", ".join(used) + ". Отключите партнёрство, чтобы сохранить историю и остановить новые начисления."
+                    }); return
+                # Deliberately keep the TopVPN account; removing partner status must not delete a login.
+                connection.execute("DELETE FROM referral_partners WHERE id=?", (partner_id,))
+            self._json(HTTPStatus.OK, {"deleted":True,"partnerId":partner_id})
+        except sqlite3.IntegrityError:
+            self._json(HTTPStatus.CONFLICT, {"error":"partner_has_history", "message":"Нельзя удалить партнёра, пока с ним связаны данные. Отключите партнёрство вместо удаления."})
+
+    def _partner_admin_payout(self, partner_id):
+        if not self._referral_admin():
+            return
+        payload = self._read_json()
+        reference = payload.get("transferReference") if payload else None
+        if not isinstance(reference,str) or not 8 <= len(reference.strip()) <= 200 or payload.get("confirmed") is not True:
+            self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error":"invalid_transfer", "message":"Подтвердите выполненный перевод и укажите его идентификатор (8–200 символов)"}); return
+        now, payout_id = int(time.time()), str(uuid.uuid4())
+        try:
+            with db() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                entries = connection.execute("""SELECT c.id,c.amount_kopecks FROM referral_commissions c JOIN payments p ON p.id=c.payment_id
+                    WHERE c.partner_id=? AND c.status='pending' AND c.available_at<=? AND (c.kind='reversal' OR p.status='paid')""", (partner_id,now)).fetchall()
+                total = sum(row["amount_kopecks"] for row in entries)
+                # The UI must acknowledge the exact displayed balance, not a moving target.
+                if total <= 0 or type(payload.get("amountKopecks")) is not int or payload["amountKopecks"] != total:
+                    self._json(HTTPStatus.CONFLICT, {"error":"balance_changed", "message":"Баланс изменился или к выплате пока нет средств. Обновите данные"}); return
+                connection.execute("INSERT INTO referral_payouts(id,partner_id,amount_kopecks,transfer_reference,created_at) VALUES(?,?,?,?,?)",
+                                   (payout_id,partner_id,total,reference.strip(),now))
+                connection.executemany("UPDATE referral_commissions SET status='paid',payout_id=? WHERE id=?", [(payout_id,row["id"]) for row in entries])
+            self._json(HTTPStatus.CREATED, {"payoutId":payout_id,"amountKopecks":total})
+        except sqlite3.IntegrityError:
+            self._json(HTTPStatus.CONFLICT, {"error":"transfer_exists", "message":"Этот перевод уже зарегистрирован"})
+
+    def _support_create(self):
+        payload = self._read_json()
+        if payload is None:
+            self._json(HTTPStatus.BAD_REQUEST, {"error":"invalid_json"}); return
+        account = self._account()
+        subject = str(payload.get("subject", "")).strip()
+        body = str(payload.get("message", "")).strip()
+        display_name = account["username"] if account else str(payload.get("displayName", "")).strip()
+        email = "" if account else str(payload.get("email", "")).strip().lower()
+        if not 2 <= len(display_name) <= 80 or not 3 <= len(subject) <= 120 or not 5 <= len(body) <= 5000:
+            self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error":"invalid_ticket", "message":"Заполните тему и подробно опишите проблему"}); return
+        if account is None and (len(email) > 254 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email)):
+            self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error":"invalid_email", "message":"Укажите действующий адрес электронной почты"}); return
+        ticket_id, guest_token, now = uuid.uuid4().hex[:12], "", int(time.time())
+        guest_hash = None
+        if account is None:
+            guest_token = secrets.token_urlsafe(32)
+            guest_hash = token_digest(guest_token)
+        with db() as connection:
+            connection.execute(
+                "INSERT INTO support_tickets(id,account_id,guest_token_hash,display_name,email,subject,status,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                (ticket_id, account["id"] if account else None, guest_hash, display_name, email or None, subject, "open", now, now),
+            )
+            connection.execute("INSERT INTO support_messages(ticket_id,author,body,created_at) VALUES(?,?,?,?)", (ticket_id,"user",body,now))
+            ticket = connection.execute("SELECT * FROM support_tickets WHERE id=?", (ticket_id,)).fetchone()
+        response = {"ticket": self._ticket_payload(ticket)}
+        if guest_token:
+            response["accessToken"] = guest_token
+        if SUPPORT_NOTIFICATION_EMAIL:
+            sent = send_email(SUPPORT_NOTIFICATION_EMAIL, "Новое обращение в поддержку TopVPN",
+                f"Новое обращение #{ticket_id}: {subject}\nОт: {display_name}" + (f" <{email}>" if email else "") +
+                f"\n\n{body}\n\nОткрыть панель поддержки: {PUBLIC_SITE_URL}/support/admin/")
+            if not sent:
+                print(f"New support ticket notification was not sent for ticket {ticket_id}", flush=True)
+        self._json(HTTPStatus.CREATED, response)
+
+    def _support_list(self):
+        account = self._account()
+        if account is None:
+            self._json(HTTPStatus.UNAUTHORIZED, {"error":"invalid_token"}); return
+        with db() as connection:
+            tickets = connection.execute("SELECT * FROM support_tickets WHERE account_id=? ORDER BY updated_at DESC", (account["id"],)).fetchall()
+        self._json(HTTPStatus.OK, {"tickets":[self._ticket_payload(ticket) for ticket in tickets]})
+
+    def _support_get(self, ticket_id):
+        ticket = self._ticket_access(ticket_id)
+        if ticket is None:
+            self._json(HTTPStatus.NOT_FOUND, {"error":"ticket_not_found"}); return
+        self._json(HTTPStatus.OK, {"ticket":self._ticket_payload(ticket)})
+
+    def _support_reply(self, ticket_id):
+        ticket = self._ticket_access(ticket_id)
+        if ticket is None:
+            self._json(HTTPStatus.NOT_FOUND, {"error":"ticket_not_found"}); return
+        payload = self._read_json()
+        body = str(payload.get("message", "")).strip() if payload else ""
+        if not 1 <= len(body) <= 5000:
+            self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error":"invalid_message"}); return
+        now = int(time.time())
+        with db() as connection:
+            connection.execute("INSERT INTO support_messages(ticket_id,author,body,created_at) VALUES(?,?,?,?)", (ticket_id,"user",body,now))
+            connection.execute("UPDATE support_tickets SET status='open',updated_at=? WHERE id=?", (now,ticket_id))
+            updated = connection.execute("SELECT * FROM support_tickets WHERE id=?", (ticket_id,)).fetchone()
+        self._json(HTTPStatus.CREATED, {"ticket":self._ticket_payload(updated)})
+
+    def _support_admin_list(self):
+        if not self._support_admin():
+            self._json(HTTPStatus.UNAUTHORIZED, {"error":"invalid_admin_token"}); return
+        with db() as connection:
+            tickets = connection.execute("SELECT * FROM support_tickets ORDER BY CASE status WHEN 'open' THEN 0 ELSE 1 END, updated_at DESC").fetchall()
+        self._json(HTTPStatus.OK, {"tickets":[self._ticket_payload(ticket, True) for ticket in tickets]})
+
+    def _support_admin_get(self, ticket_id):
+        if not self._support_admin():
+            self._json(HTTPStatus.UNAUTHORIZED, {"error":"invalid_admin_token"}); return
+        with db() as connection:
+            ticket = connection.execute("SELECT * FROM support_tickets WHERE id=?", (ticket_id,)).fetchone()
+        if ticket is None:
+            self._json(HTTPStatus.NOT_FOUND, {"error":"ticket_not_found"}); return
+        self._json(HTTPStatus.OK, {"ticket":self._ticket_payload(ticket, True)})
+
+    def _support_admin_reply(self, ticket_id):
+        if not self._support_admin():
+            self._json(HTTPStatus.UNAUTHORIZED, {"error":"invalid_admin_token"}); return
+        payload = self._read_json()
+        body = str(payload.get("message", "")).strip() if payload else ""
+        if not 1 <= len(body) <= 5000:
+            self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error":"invalid_message"}); return
+        now = int(time.time())
+        with db() as connection:
+            ticket = connection.execute("SELECT * FROM support_tickets WHERE id=?", (ticket_id,)).fetchone()
+            if ticket is None:
+                self._json(HTTPStatus.NOT_FOUND, {"error":"ticket_not_found"}); return
+            connection.execute("INSERT INTO support_messages(ticket_id,author,body,created_at) VALUES(?,?,?,?)", (ticket_id,"support",body,now))
+            connection.execute("UPDATE support_tickets SET status='answered',updated_at=? WHERE id=?", (now,ticket_id))
+            updated = connection.execute("SELECT * FROM support_tickets WHERE id=?", (ticket_id,)).fetchone()
+            recipient = None
+            if updated["account_id"]:
+                owner = connection.execute(
+                    "SELECT email FROM accounts WHERE id=? AND email_verified_at IS NOT NULL", (updated["account_id"],)
+                ).fetchone()
+                recipient = owner["email"] if owner else None
+        if recipient:
+            sent = send_email(
+                recipient,
+                "Поддержка TopVPN ответила на обращение",
+                "На ваше обращение «" + updated["subject"] + "» поступил ответ.\n\nОткройте поддержку TopVPN, чтобы прочитать его и продолжить диалог: " + PUBLIC_SITE_URL + "/support/",
+            )
+            if not sent:
+                print(f"Support reply notification was not sent for ticket {ticket_id}", flush=True)
+        self._json(HTTPStatus.CREATED, {"ticket":self._ticket_payload(updated, True)})
+
+    def _request_email_verification(self):
+        account = self._account()
+        if account is None:
+            self._json(HTTPStatus.UNAUTHORIZED, {"error":"invalid_token"}); return
+        if not email_is_configured():
+            self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error":"email_not_configured", "message":"Отправка писем пока не настроена"}); return
+        payload = self._read_json()
+        address = str(payload.get("email", "")).strip().lower() if payload else ""
+        if len(address) > 254 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", address):
+            self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error":"invalid_email", "message":"Укажите корректный адрес электронной почты"}); return
+        now = int(time.time())
+        with db() as connection:
+            current = connection.execute(
+            "SELECT email,email_verified_at,email_verification_sent_at FROM accounts WHERE id=?", (account["id"],)
+            ).fetchone()
+            if current["email"] == address and current["email_verified_at"]:
+                self._json(HTTPStatus.OK, {"email":address,"verified":True}); return
+            if current["email_verification_sent_at"] and now - int(current["email_verification_sent_at"]) < 60:
+                self._json(HTTPStatus.TOO_MANY_REQUESTS, {"error":"verification_rate_limited", "message":"Повторный код можно запросить через минуту"}); return
+            exists = connection.execute(
+                "SELECT 1 FROM accounts WHERE id<>? AND (email=? OR pending_email=?) LIMIT 1",
+                (account["id"], address, address),
+            ).fetchone()
+            if exists:
+                self._json(HTTPStatus.CONFLICT, {"error":"email_in_use", "message":"Этот адрес уже связан с другим аккаунтом"}); return
+            code = f"{secrets.randbelow(100000000):08d}"
+            connection.execute(
+                "UPDATE accounts SET pending_email=?,email_verification_hash=?,email_verification_expires_at=?,email_verification_sent_at=?,email_verification_attempts=0,updated_at=? WHERE id=?",
+                (address,token_digest(code),now+1800,now,now,account["id"]),
+            )
+        delivered = send_email(
+            address,
+            "Подтверждение адреса TopVPN",
+            "Код подтверждения email: " + code + "\n\nКод действует 30 минут. Если вы не запрашивали его, просто проигнорируйте это письмо.",
+        )
+        if not delivered:
+            with db() as connection:
+                connection.execute(
+                    "UPDATE accounts SET pending_email=NULL,email_verification_hash=NULL,email_verification_expires_at=NULL WHERE id=? AND email_verification_hash=?",
+                    (account["id"],token_digest(code)),
+                )
+            self._json(HTTPStatus.BAD_GATEWAY, {"error":"email_delivery_failed", "message":"Не удалось отправить письмо. Попробуйте позже"}); return
+        self._json(HTTPStatus.OK, {"email":address,"verificationSent":True})
+
+    def _confirm_email_verification(self):
+        account = self._account()
+        if account is None:
+            self._json(HTTPStatus.UNAUTHORIZED, {"error":"invalid_token"}); return
+        payload = self._read_json()
+        code = str(payload.get("code", "")).strip() if payload else ""
+        if not re.fullmatch(r"\d{8}", code):
+            self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error":"invalid_verification_code", "message":"Введите 8-значный код из письма"}); return
+        now = int(time.time())
+        with db() as connection:
+            pending = connection.execute(
+                "SELECT pending_email,email_verification_hash,email_verification_expires_at,email_verification_attempts FROM accounts WHERE id=?", (account["id"],)
+            ).fetchone()
+            if not pending["pending_email"] or not pending["email_verification_hash"] or int(pending["email_verification_expires_at"] or 0) < now:
+                self._json(HTTPStatus.GONE, {"error":"verification_expired", "message":"Код истёк. Запросите новый"}); return
+            if int(pending["email_verification_attempts"] or 0) >= 10:
+                self._json(HTTPStatus.TOO_MANY_REQUESTS, {"error":"verification_attempts_exceeded", "message":"Слишком много попыток. Запросите новый код"}); return
+            if not hmac.compare_digest(token_digest(code), pending["email_verification_hash"]):
+                connection.execute("UPDATE accounts SET email_verification_attempts=email_verification_attempts+1 WHERE id=?", (account["id"],))
+                self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error":"invalid_verification_code", "message":"Неверный код подтверждения"}); return
+            try:
+                connection.execute(
+                    "UPDATE accounts SET email=pending_email,email_verified_at=?,pending_email=NULL,email_verification_hash=NULL,email_verification_expires_at=NULL,email_verification_sent_at=NULL,email_verification_attempts=0,updated_at=? WHERE id=?",
+                    (now,now,account["id"]),
+                )
+            except sqlite3.IntegrityError:
+                self._json(HTTPStatus.CONFLICT, {"error":"email_in_use", "message":"Этот адрес уже связан с другим аккаунтом"}); return
+            address = pending["pending_email"]
+        self._json(HTTPStatus.OK, {"email":address,"verified":True})
+
+    def _create_account(self):
+        payload = self._read_json()
+        if payload is None:
+            self._json(HTTPStatus.BAD_REQUEST, {"error": "invalid_json"}); return
+        username = normalize_username(payload.get("username"))
+        error = username_error(username) or password_error(payload.get("password"))
+        if error:
+            self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error": "invalid_credentials", "message": error}); return
+        password = str(payload["password"])
+        token, salt, account_id, now = secrets.token_urlsafe(32), secrets.token_hex(16), str(uuid.uuid4()), int(time.time())
+        try:
+            with db() as connection:
+                code = payload.get("promoCode") or payload.get("referralCode") or ""
+                quote = referral_quote(connection, 1, code=code, explicit=bool(payload.get("promoCode")))
+                connection.execute("INSERT INTO accounts(id,username,token_hash,status,created_at,updated_at,password_salt,password_hash) VALUES(?,?,?,?,?,?,?,?)",
+                  (account_id,username,token_digest(token),"active",now,now,salt,password_digest(password,salt)))
+                bind_referral(connection, account_id, quote["partner"], now)
+        except ReferralError as error:
+            self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error":"invalid_promo_code", "message":str(error)}); return
+        except sqlite3.IntegrityError:
+            self._json(HTTPStatus.CONFLICT, {"error": "username_taken"}); return
+        self._json(HTTPStatus.CREATED, {"account": {"id": account_id,"username":username,"status":"active","subscriptions":[]}, "token":token})
+
+    def _create_session(self):
+        payload = self._read_json()
+        username = normalize_username(payload.get("username") if payload else None)
+        password = payload.get("password") if payload else None
+        if username_error(username) or not isinstance(password, str):
+            self._json(HTTPStatus.UNAUTHORIZED, {"error":"invalid_credentials"}); return
+        with db() as connection:
+            account = connection.execute("SELECT id,username,status,created_at,password_salt,password_hash FROM accounts WHERE username=? COLLATE NOCASE", (username,)).fetchone()
+            valid = bool(account and account["password_salt"] and account["password_hash"] and hmac.compare_digest(password_digest(password,account["password_salt"]),account["password_hash"]))
+            if not valid:
+                self._json(HTTPStatus.UNAUTHORIZED, {"error":"invalid_credentials"}); return
+            token = secrets.token_urlsafe(32)
+            connection.execute("UPDATE accounts SET token_hash=?,updated_at=? WHERE id=?", (token_digest(token),int(time.time()),account["id"]))
+        self._json(HTTPStatus.OK, {"account":account_payload(account),"token":token})
+
+    def _request_password_reset(self):
+        payload = self._read_json()
+        username = normalize_username(payload.get("username") if payload else None)
+        generic = {"ok": True, "message": "Если аккаунт с подтверждённой почтой существует, письмо для восстановления отправлено"}
+        if not email_is_configured():
+            self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error":"email_not_configured", "message":"Отправка писем пока не настроена"}); return
+        now = int(time.time())
+        with db() as connection:
+            account = connection.execute("SELECT id,email,email_verified_at FROM accounts WHERE username=? COLLATE NOCASE", (username,)).fetchone()
+            if not account or not account["email"] or not account["email_verified_at"]:
+                self._json(HTTPStatus.OK, generic); return
+            prior = connection.execute("SELECT sent_at FROM password_reset_requests WHERE account_id=?", (account["id"],)).fetchone()
+            if prior and now - int(prior["sent_at"]) < 60:
+                self._json(HTTPStatus.OK, generic); return
+            token = secrets.token_urlsafe(32)
+            connection.execute("INSERT INTO password_reset_requests(account_id,token_hash,expires_at,sent_at,attempts) VALUES(?,?,?,?,0) ON CONFLICT(account_id) DO UPDATE SET token_hash=excluded.token_hash,expires_at=excluded.expires_at,sent_at=excluded.sent_at,attempts=0",
+                               (account["id"], token_digest(token), now + 1800, now))
+            recipient = account["email"]
+        link = PUBLIC_ACCOUNT_URL + "?reset=" + token
+        if not send_email(recipient, "Восстановление пароля TopVPN", "Чтобы задать новый пароль, откройте ссылку (действует 30 минут):\n\n" + link + "\n\nЕсли вы не запрашивали восстановление, проигнорируйте это письмо."):
+            print("Password recovery email delivery failed", flush=True)
+        self._json(HTTPStatus.OK, generic)
+
+    def _confirm_password_reset(self):
+        payload = self._read_json()
+        token = payload.get("token") if payload else None
+        password = payload.get("newPassword") if payload else None
+        error = password_error(password)
+        if error:
+            self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error":"invalid_password", "message":error}); return
+        if not isinstance(token, str) or len(token) > 200:
+            self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error":"invalid_reset_token"}); return
+        now = int(time.time())
+        with db() as connection:
+            reset = connection.execute("SELECT * FROM password_reset_requests WHERE token_hash=?", (token_digest(token),)).fetchone()
+            if not reset or int(reset["expires_at"]) < now or int(reset["attempts"]) >= 10:
+                self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error":"invalid_or_expired_reset_token", "message":"Ссылка недействительна или истекла. Запросите новую"}); return
+            salt = secrets.token_hex(16)
+            connection.execute("UPDATE accounts SET password_salt=?,password_hash=?,token_hash=?,updated_at=? WHERE id=?",
+                (salt,password_digest(password,salt),token_digest(secrets.token_urlsafe(32)),now,reset["account_id"]))
+            connection.execute("DELETE FROM password_reset_requests WHERE account_id=?", (reset["account_id"],))
+        self._json(HTTPStatus.OK, {"ok":True,"message":"Пароль изменён. Войдите с новым паролем"})
+
+    def _device_create(self):
+        account = self._account()
+        if account is None:
+            self._json(HTTPStatus.UNAUTHORIZED, {"error":"invalid_token"}); return
+        payload = self._read_json()
+        name = normalize_device_name(payload.get("name") if payload else None)
+        error = device_name_error(name)
+        if error:
+            self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error":"invalid_device_name","message":error}); return
+        ensure_legacy_device(account)
+        with db() as connection:
+            expiry = int(connection.execute("SELECT subscription_expires_at FROM accounts WHERE id=?", (account["id"],)).fetchone()[0] or 0)
+            count = connection.execute("SELECT count(*) FROM devices WHERE account_id=?", (account["id"],)).fetchone()[0]
+            duplicate = connection.execute(
+                "SELECT 1 FROM devices WHERE account_id=? AND display_name=? COLLATE NOCASE", (account["id"],name)
+            ).fetchone()
+        if expiry <= int(time.time()):
+            self._json(HTTPStatus.PAYMENT_REQUIRED, {"error":"subscription_required","message":"Сначала оплатите подписку"}); return
+        if count >= MAX_DEVICES:
+            self._json(HTTPStatus.CONFLICT, {"error":"device_limit","message":"Можно создать не более 5 подключений"}); return
+        if duplicate:
+            self._json(HTTPStatus.CONFLICT, {"error":"device_name_taken","message":"Подключение с таким названием уже существует"}); return
+        device_id, now = str(uuid.uuid4()), int(time.time())
+        for _ in range(10):
+            email = f"{account['username']}__{secrets.token_hex(3)}"
+            if not xui_get_client(email):
+                break
+        else:
+            self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error":"device_id_unavailable"}); return
+        try:
+            xui_request("POST", "/panel/api/clients/add", {
+                "client": new_xui_client(email, account["id"], expiry * 1000, name),
+                "inboundIds": [XUI_INBOUND_ID],
+            })
+            with db() as connection:
+                connection.execute(
+                    "INSERT INTO devices(id,account_id,xui_email,display_name,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                    (device_id,account["id"],email,name,now,now),
+                )
+            refreshed = self._account()
+            self._json(HTTPStatus.CREATED, {"account":account_payload(refreshed)})
+        except sqlite3.IntegrityError:
+            try: xui_request("POST", "/panel/api/clients/del/" + urllib.parse.quote(email, safe=""))
+            except Exception: pass
+            self._json(HTTPStatus.CONFLICT, {"error":"device_name_taken"})
+        except Exception as error:
+            print(f"3x-ui device create failed: {type(error).__name__}", flush=True)
+            self._json(HTTPStatus.BAD_GATEWAY, {"error":"device_create_failed","message":"Не удалось создать подключение"})
+
+    def _device_rename(self, device_id):
+        account = self._account()
+        if account is None:
+            self._json(HTTPStatus.UNAUTHORIZED, {"error":"invalid_token"}); return
+        payload = self._read_json()
+        name = normalize_device_name(payload.get("name") if payload else None)
+        error = device_name_error(name)
+        if error:
+            self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error":"invalid_device_name","message":error}); return
+        with db() as connection:
+            device = connection.execute("SELECT * FROM devices WHERE id=? AND account_id=?", (device_id,account["id"])).fetchone()
+            duplicate = connection.execute(
+                "SELECT 1 FROM devices WHERE account_id=? AND id<>? AND display_name=? COLLATE NOCASE",
+                (account["id"],device_id,name),
+            ).fetchone()
+        if not device:
+            self._json(HTTPStatus.NOT_FOUND, {"error":"device_not_found"}); return
+        if duplicate:
+            self._json(HTTPStatus.CONFLICT, {"error":"device_name_taken","message":"Подключение с таким названием уже существует"}); return
+        try:
+            update_xui_client(device["xui_email"], comment=f"TopVPN · {name} · {account['id']}")
+            with db() as connection:
+                connection.execute("UPDATE devices SET display_name=?,updated_at=? WHERE id=?", (name,int(time.time()),device_id))
+            self._json(HTTPStatus.OK, {"account":account_payload(account)})
+        except Exception as error:
+            print(f"3x-ui device rename failed: {type(error).__name__}", flush=True)
+            self._json(HTTPStatus.BAD_GATEWAY, {"error":"device_rename_failed"})
+
+    def _device_delete(self, device_id):
+        account = self._account()
+        if account is None:
+            self._json(HTTPStatus.UNAUTHORIZED, {"error":"invalid_token"}); return
+        with db() as connection:
+            device = connection.execute("SELECT * FROM devices WHERE id=? AND account_id=?", (device_id,account["id"])).fetchone()
+        if not device:
+            self._json(HTTPStatus.NOT_FOUND, {"error":"device_not_found"}); return
+        try:
+            if xui_get_client(device["xui_email"]):
+                xui_request("POST", "/panel/api/clients/del/" + urllib.parse.quote(device["xui_email"], safe=""))
+            with db() as connection:
+                connection.execute("DELETE FROM devices WHERE id=?", (device_id,))
+            self._json(HTTPStatus.OK, {"account":account_payload(account)})
+        except Exception as error:
+            print(f"3x-ui device delete failed: {type(error).__name__}", flush=True)
+            self._json(HTTPStatus.BAD_GATEWAY, {"error":"device_delete_failed"})
+
+    def _create_payment(self):
+        account = self._account()
+        if account is None:
+            self._json(HTTPStatus.UNAUTHORIZED, {"error":"invalid_token"}); return
+        payload = self._read_json()
+        try: months = int(payload.get("months")) if payload else 0
+        except (TypeError, ValueError): months = 0
+        platform = str(payload.get("platform", "universal")) if payload else "universal"
+        device_name = normalize_device_name(payload.get("deviceName") if payload else None)
+        ensure_legacy_device(account)
+        with db() as connection:
+            has_devices = bool(connection.execute("SELECT 1 FROM devices WHERE account_id=? LIMIT 1", (account["id"],)).fetchone())
+        if months not in TARIFFS or (not has_devices and device_name_error(device_name)):
+            self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error":"invalid_purchase"}); return
+        payment_id, order_id, now = str(uuid.uuid4()), f"web_{uuid.uuid4().hex}", int(time.time())
+        try:
+            with db() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                quote = referral_quote(connection, months, account["id"], payload.get("promoCode") or payload.get("referralCode") or "", explicit=bool(payload.get("promoCode")))
+                partner = quote["partner"]
+                bind_referral(connection, account["id"], partner, now)
+        except ReferralError as error:
+            self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error":"invalid_promo_code", "message":str(error)}); return
+        amount = quote["amount"]
+        return_url = PUBLIC_ACCOUNT_URL + f"?payment={payment_id}"
+        provider_payload = {
+          "amount":str(amount), "order_id":order_id, "payment_currency":"RUB", "payment_method":"sbp",
+          "description":f"VPN подписка на {months} мес.", "terminal_id":ROLLYPAY_TERMINAL_ID, "test":ROLLYPAY_TEST_MODE,
+          "customer_id":account["id"], "metadata":{"source":"website","account_id":account["id"],"months":months},
+          "success_redirect_url":return_url+"&result=success", "fail_redirect_url":return_url+"&result=fail"}
+        try:
+            result = rollypay_request("POST", "payments", provider_payload)
+            provider_id, pay_url = str(result["payment_id"]), str(result["pay_url"])
+        except (KeyError, RuntimeError, urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
+            print(f"RollyPay create failed: {type(error).__name__}", flush=True)
+            self._json(HTTPStatus.BAD_GATEWAY, {"error":"payment_provider_unavailable","message":"Не удалось открыть оплату. Попробуйте ещё раз"}); return
+        with db() as connection:
+            connection.execute("INSERT INTO payments(id,account_id,provider_id,order_id,months,platform,amount,status,test,pay_url,created_at,updated_at,device_name,base_amount,promo_code,referral_partner_id,commission_percent,commission_months) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+              (payment_id,account["id"],provider_id,order_id,months,platform,amount,str(result.get("status","created")),int(ROLLYPAY_TEST_MODE),pay_url,now,now,device_name or None,
+               quote["baseAmount"],quote["promoCode"] or None,partner["id"] if partner else None,partner["commission_percent"] if partner else 0,partner["commission_months"] if partner else 0))
+        self._json(HTTPStatus.CREATED, {"paymentId":payment_id,"payUrl":pay_url,"status":result.get("status","created"),"test":ROLLYPAY_TEST_MODE,"amount":amount})
+
+    def _google_play_purchase(self):
+        account = self._account()
+        if account is None:
+            self._json(HTTPStatus.UNAUTHORIZED, {"error":"invalid_token"}); return
+        payload = self._read_json()
+        purchase_token = payload.get("purchaseToken") if payload else None
+        if not isinstance(purchase_token, str) or not purchase_token or len(purchase_token) > 4096:
+            self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error":"invalid_purchase_token"}); return
+        if not GOOGLE_PLAY_SERVICE_ACCOUNT_FILE:
+            self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error":"google_play_not_configured","message":"Покупки Google Play пока не настроены на сервере"}); return
+        try:
+            verified = google_play_subscription(purchase_token)
+        except Exception as error:
+            print(f"Google Play verification failed: {type(error).__name__}", flush=True)
+            self._json(HTTPStatus.BAD_GATEWAY, {"error":"google_play_verification_unavailable","message":"Не удалось проверить оплату в Google Play. Попробуйте ещё раз"}); return
+
+        line_items = verified.get("lineItems") or []
+        matching_items = [item for item in line_items if item.get("productId") == GOOGLE_PLAY_PRODUCT_ID]
+        identifiers = verified.get("externalAccountIdentifiers") or {}
+        if (not matching_items or identifiers.get("obfuscatedExternalAccountId") != google_play_account_hash(account["id"])):
+            self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error":"google_play_purchase_mismatch","message":"Покупка не привязана к этому аккаунту TopVPN"}); return
+        state = str(verified.get("subscriptionState", ""))
+        valid_states = {"SUBSCRIPTION_STATE_ACTIVE", "SUBSCRIPTION_STATE_IN_GRACE_PERIOD", "SUBSCRIPTION_STATE_CANCELED"}
+        expiries = [(item, google_play_expiry_timestamp(item.get("expiryTime"))) for item in matching_items]
+        matching_items = [(item, expiry) for item, expiry in expiries if expiry > int(time.time())]
+        if state not in valid_states or not matching_items:
+            self._json(HTTPStatus.PAYMENT_REQUIRED, {"error":"google_play_subscription_inactive","message":"Подписка Google Play не активна"}); return
+        item, purchase_expiry = max(matching_items, key=lambda pair: pair[1])
+        offer = item.get("offerDetails") or {}
+        base_plan_id = offer.get("basePlanId")
+        order_id = str(verified.get("latestOrderId", ""))[:200] or None
+        token_hash = hashlib.sha256(purchase_token.encode("utf-8")).hexdigest()
+        now = int(time.time())
+        device_name = normalize_device_name(payload.get("deviceName") if payload else None)
+
+        with FINALIZE_LOCK, DEVICES_LOCK:
+            ensure_legacy_device(account)
+            with db() as connection:
+                previous = connection.execute("SELECT account_id FROM google_play_purchases WHERE purchase_token_hash=?", (token_hash,)).fetchone()
+                if previous and previous["account_id"] != account["id"]:
+                    self._json(HTTPStatus.CONFLICT, {"error":"google_play_purchase_already_claimed","message":"Эта покупка уже привязана к другому аккаунту"}); return
+                current_expiry = int(connection.execute("SELECT subscription_expires_at FROM accounts WHERE id=?", (account["id"],)).fetchone()[0] or 0)
+                devices = connection.execute("SELECT * FROM devices WHERE account_id=? ORDER BY created_at,rowid", (account["id"],)).fetchall()
+            if not devices and device_name_error(device_name):
+                self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error":"device_name_required","message":"Укажите название первого подключения"}); return
+            granted_expiry = max(current_expiry, purchase_expiry)
+            try:
+                if not devices:
+                    display_name = device_name or "Основное подключение"
+                    email = account["username"]
+                    if xui_get_client(email):
+                        update_xui_client(email, expiryTime=granted_expiry * 1000, enable=True,
+                                          comment=f"TopVPN · {display_name} · {account['id']}")
+                    else:
+                        xui_request("POST", "/panel/api/clients/add", {
+                            "client": new_xui_client(email, account["id"], granted_expiry * 1000, display_name),
+                            "inboundIds": [XUI_INBOUND_ID],
+                        })
+                    with db() as connection:
+                        connection.execute("INSERT INTO devices(id,account_id,xui_email,display_name,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                                           (str(uuid.uuid4()),account["id"],email,display_name,now,now))
+                    devices = [{"xui_email":email}]
+                else:
+                    for device in devices:
+                        if not update_xui_client(device["xui_email"], expiryTime=granted_expiry * 1000, enable=True):
+                            xui_request("POST", "/panel/api/clients/add", {
+                                "client": new_xui_client(device["xui_email"], account["id"], granted_expiry * 1000, device["display_name"]),
+                                "inboundIds": [XUI_INBOUND_ID],
+                            })
+                for device in devices:
+                    if not xui_subscription(device["xui_email"]):
+                        raise RuntimeError("3x-ui client verification failed")
+                with db() as connection:
+                    connection.execute("UPDATE accounts SET subscription_expires_at=?,updated_at=? WHERE id=?",
+                                       (granted_expiry,now,account["id"]))
+                    connection.execute("""INSERT INTO google_play_purchases
+                        (purchase_token_hash,account_id,product_id,base_plan_id,order_id,expiry_at,state,device_name,created_at,updated_at,fulfilled_at,fulfillment_error)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?,NULL)
+                        ON CONFLICT(purchase_token_hash) DO UPDATE SET product_id=excluded.product_id,
+                        base_plan_id=excluded.base_plan_id,order_id=excluded.order_id,expiry_at=excluded.expiry_at,
+                        state=excluded.state,updated_at=excluded.updated_at,fulfilled_at=excluded.fulfilled_at,fulfillment_error=NULL""",
+                        (token_hash,account["id"],GOOGLE_PLAY_PRODUCT_ID,base_plan_id,order_id,purchase_expiry,state,device_name,now,now,now))
+                self._json(HTTPStatus.OK, {"verified":True,"fulfilled":True,"subscriptionExpiresAt":granted_expiry})
+            except Exception as error:
+                print(f"Google Play fulfillment failed: {type(error).__name__}", flush=True)
+                with db() as connection:
+                    connection.execute("UPDATE google_play_purchases SET fulfillment_error=?,updated_at=? WHERE purchase_token_hash=?",
+                                       (type(error).__name__,int(time.time()),token_hash))
+                self._json(HTTPStatus.BAD_GATEWAY, {"error":"google_play_fulfillment_failed","message":"Оплата подтверждена, но выдача доступа задерживается. Нажмите «Восстановить покупки» или обратитесь в поддержку"})
+
+    def _payment_status(self, payment_id):
+        account = self._account()
+        if account is None:
+            self._json(HTTPStatus.UNAUTHORIZED, {"error":"invalid_token"}); return
+        with db() as connection:
+            payment = connection.execute("SELECT * FROM payments WHERE id=? AND account_id=?", (payment_id,account["id"])).fetchone()
+        if payment is None:
+            self._json(HTTPStatus.NOT_FOUND, {"error":"payment_not_found"}); return
+        status = payment["status"]
+        try:
+            result = rollypay_request("GET", f"payments/{payment['provider_id']}")
+            status = str(result.get("status",status))
+            with db() as connection:
+                connection.execute("UPDATE payments SET status=?,updated_at=? WHERE id=?", (status,int(time.time()),payment_id))
+                if status.lower() in {"refunded", "chargeback", "reversed"}:
+                    reverse_referral_commission(connection, payment_id, int(time.time()))
+        except (RuntimeError, urllib.error.URLError, TimeoutError, json.JSONDecodeError): pass
+        fulfilled = fulfill_payment(payment_id) if status == "paid" else False
+        self._json(HTTPStatus.OK, {"payment":{"id":payment_id,"status":status,"amount":payment["amount"],"months":payment["months"],"platform":payment["platform"],"test":bool(payment["test"]),"fulfilled":fulfilled}})
+
+    def do_PATCH(self):
+        if not self._origin_allowed():
+            self._json(HTTPStatus.FORBIDDEN, {"error":"origin_not_allowed"}); return
+        path = urlsplit(self.path).path
+        if path.startswith("/v1/admin/partners/"):
+            self._partner_admin_update(path[len("/v1/admin/partners/"):].strip("/")); return
+        if path == "/v1/account/password":
+            self._change_password(); return
+        if path.startswith("/v1/devices/"):
+            with DEVICES_LOCK: self._device_rename(path[len("/v1/devices/"):].strip("/"))
+            return
+        if path.startswith("/v1/admin/support/tickets/"):
+            self._support_admin_update(path[len("/v1/admin/support/tickets/"):].strip("/")); return
+        self._json(HTTPStatus.NOT_FOUND, {"error":"not_found"})
+
+    def do_DELETE(self):
+        if not self._origin_allowed():
+            self._json(HTTPStatus.FORBIDDEN, {"error":"origin_not_allowed"}); return
+        path = urlsplit(self.path).path
+        if path.startswith("/v1/admin/partners/"):
+            partner_id = path[len("/v1/admin/partners/"):].strip("/")
+            if partner_id and "/" not in partner_id:
+                self._partner_admin_delete(partner_id); return
+        if path.startswith("/v1/devices/"):
+            with DEVICES_LOCK: self._device_delete(path[len("/v1/devices/"):].strip("/"))
+            return
+        self._json(HTTPStatus.NOT_FOUND, {"error":"not_found"})
+
+    def _support_admin_update(self, ticket_id):
+        if not self._support_admin():
+            self._json(HTTPStatus.UNAUTHORIZED, {"error":"invalid_admin_token"}); return
+        payload = self._read_json()
+        status = str(payload.get("status", "")) if payload else ""
+        if status not in {"open", "answered", "closed"}:
+            self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error":"invalid_status"}); return
+        with db() as connection:
+            found = connection.execute("SELECT 1 FROM support_tickets WHERE id=?", (ticket_id,)).fetchone()
+            if not found:
+                self._json(HTTPStatus.NOT_FOUND, {"error":"ticket_not_found"}); return
+            connection.execute("UPDATE support_tickets SET status=?,updated_at=? WHERE id=?", (status,int(time.time()),ticket_id))
+        self._json(HTTPStatus.OK, {"ok":True,"status":status})
+
+    def _change_password(self):
+        payload = self._read_json()
+        account = self._account()
+        if account is None:
+            self._json(HTTPStatus.UNAUTHORIZED, {"error":"invalid_token"}); return
+        current_password = payload.get("currentPassword") if payload else None
+        new_password = payload.get("newPassword") if payload else None
+        error = password_error(new_password)
+        if error:
+            self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error":"invalid_password","message":error}); return
+        if not isinstance(current_password, str):
+            self._json(HTTPStatus.FORBIDDEN, {"error":"invalid_current_password"}); return
+        with db() as connection:
+            credentials = connection.execute("SELECT password_salt,password_hash FROM accounts WHERE id=?", (account["id"],)).fetchone()
+            valid = bool(credentials and credentials["password_salt"] and credentials["password_hash"] and
+                         hmac.compare_digest(password_digest(current_password, credentials["password_salt"]), credentials["password_hash"]))
+            if not valid:
+                self._json(HTTPStatus.FORBIDDEN, {"error":"invalid_current_password"}); return
+            salt = secrets.token_hex(16)
+            connection.execute("UPDATE accounts SET password_salt=?,password_hash=?,updated_at=? WHERE id=?",
+                               (salt,password_digest(str(new_password),salt),int(time.time()),account["id"]))
+        self._json(HTTPStatus.OK, {"ok":True})
+
+if __name__ == "__main__":
+    initialize()
+    def referral_worker():
+        while True:
+            try:
+                refresh_referral_payments()
+            except Exception as error:
+                print(f"Referral payment worker failed: {type(error).__name__}", flush=True)
+            time.sleep(300)
+    threading.Thread(target=referral_worker, name="referral-payments", daemon=True).start()
+    def notification_worker():
+        while True:
+            try:
+                send_due_subscription_notifications()
+            except Exception as error:
+                print(f"Email notification worker failed: {type(error).__name__}", flush=True)
+            time.sleep(300)
+    threading.Thread(target=notification_worker, name="email-notifications", daemon=True).start()
+    server = ThreadingHTTPServer((BIND_ADDR, PORT), Handler)
+    print(f"TopVPN account API listening on {BIND_ADDR}:{PORT}", flush=True)
+    server.serve_forever()
