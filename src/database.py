@@ -2,6 +2,7 @@ from sqlalchemy import create_engine, Column, Integer, String, DateTime, Boolean
 from sqlalchemy.orm import declarative_base, sessionmaker
 from datetime import datetime, timedelta
 import logging
+import os
 
 logger = logging.getLogger(__name__)
 
@@ -32,7 +33,8 @@ class PricingTier(Base):
     base_price = Column(Integer)
     discount_percent = Column(Integer, default=0)
 
-engine = create_engine('sqlite:///users.db', echo=False)
+DATABASE_URL = os.getenv("TOPVPN_BOT_DATABASE_URL", "sqlite:///users.db")
+engine = create_engine(DATABASE_URL, echo=False, connect_args={"timeout": 30} if DATABASE_URL.startswith("sqlite:") else {})
 Session = sessionmaker(bind=engine)
 
 async def init_db():
