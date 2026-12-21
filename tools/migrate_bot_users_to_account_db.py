@@ -74,6 +74,10 @@ def run(account_path, bot_path, panel_path, archive_bot_path=None):
             db.execute(f"INSERT OR IGNORE INTO main.{name} ({quoted}) SELECT {quoted} FROM legacy.{name}")
 
         users = db.execute("SELECT * FROM legacy.users ORDER BY id").fetchall()
+        user_columns = {r[1] for r in db.execute("PRAGMA table_info(users)")}
+        for column in ("vless_profile_id", "vless_profile_data"):
+            if column not in user_columns:
+                db.execute(f"ALTER TABLE users ADD COLUMN {column} TEXT")
         for user in users:
             tid = int(user["telegram_id"])
             link = db.execute("SELECT account_id FROM telegram_links WHERE telegram_id=?", (tid,)).fetchone()
@@ -122,6 +126,10 @@ def run(account_path, bot_path, panel_path, archive_bot_path=None):
                     db.execute("INSERT INTO users(telegram_id,full_name,username,registration_date,subscription_end,awg_profile_data,is_admin,notified) VALUES(?,?,?,?,?,NULL,?,?)",
                                (tid, user["full_name"], user["username"], user["registration_date"],
                                 user["subscription_end"], int(user["is_admin"] or 0), int(user["notified"] or 0)))
+                archive_data = {key: user[key] for key in ("vless_profile_id", "vless_profile_data") if key in archive_columns}
+                if archive_data:
+                    db.execute("UPDATE users SET vless_profile_id=COALESCE(vless_profile_id,?), vless_profile_data=COALESCE(vless_profile_data,?) WHERE telegram_id=?",
+                               (archive_data.get("vless_profile_id"), archive_data.get("vless_profile_data"), tid))
                 if not db.execute("SELECT 1 FROM telegram_links WHERE telegram_id=?", (tid,)).fetchone():
                     create_guest_account(db, tid, user["registration_date"], user["subscription_end"])
                     imported += 1
