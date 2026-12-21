@@ -120,13 +120,17 @@ def run(account_path, bot_path, panel_path, archive_bot_path=None):
                 raise RuntimeError("Archive bot database has no telegram_id column")
             for user in db.execute("SELECT * FROM archive.users").fetchall():
                 tid = int(user["telegram_id"])
-                if db.execute("SELECT 1 FROM legacy.users WHERE telegram_id=?", (tid,)).fetchone():
+                current_user = db.execute("SELECT 1 FROM legacy.users WHERE telegram_id=?", (tid,)).fetchone()
+                archive_data = {key: user[key] for key in ("vless_profile_id", "vless_profile_data") if key in archive_columns}
+                if current_user:
+                    if archive_data:
+                        db.execute("UPDATE users SET vless_profile_id=COALESCE(vless_profile_id,?), vless_profile_data=COALESCE(vless_profile_data,?) WHERE telegram_id=?",
+                                   (archive_data.get("vless_profile_id"), archive_data.get("vless_profile_data"), tid))
                     continue
                 if not db.execute("SELECT 1 FROM users WHERE telegram_id=?", (tid,)).fetchone():
                     db.execute("INSERT INTO users(telegram_id,full_name,username,registration_date,subscription_end,awg_profile_data,is_admin,notified) VALUES(?,?,?,?,?,NULL,?,?)",
                                (tid, user["full_name"], user["username"], user["registration_date"],
                                 user["subscription_end"], int(user["is_admin"] or 0), int(user["notified"] or 0)))
-                archive_data = {key: user[key] for key in ("vless_profile_id", "vless_profile_data") if key in archive_columns}
                 if archive_data:
                     db.execute("UPDATE users SET vless_profile_id=COALESCE(vless_profile_id,?), vless_profile_data=COALESCE(vless_profile_data,?) WHERE telegram_id=?",
                                (archive_data.get("vless_profile_id"), archive_data.get("vless_profile_data"), tid))
