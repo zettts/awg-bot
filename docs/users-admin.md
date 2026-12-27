@@ -2,12 +2,16 @@
 
 Страница https://topvpn.site/users/ использует ключ админской поддержки `TOPVPN_SUPPORT_ADMIN_TOKEN`. Сервер проверяет его для каждого запроса к `/v1/admin/users`. Ключ хранится в текущей вкладке. Вход через обычный кабинет не даёт доступа.
 
-На Oracle работают `topvpn-account-api` и `awgbot`. База общая, `/var/lib/topvpn-account/accounts.db`. При запуске API нужно восстановить бит setgid на каталоге, чтобы файлы SQLite WAL и SHM наследовали группу topvpn-account. Для этого установлен файл `/etc/systemd/system/topvpn-account-api.service.d/shared-directory.conf`.
+На Oracle работают `topvpn-account-api` и `awgbot`. База общая, `/var/lib/topvpn-account/accounts.db`. Для наследования группы topvpn-account файлами SQLite WAL и SHM systemd задаёт режим каталога через `/etc/systemd/system/topvpn-account-api.service.d/shared-directory.conf`. При восстановлении старой базы проверьте группу уже существующих файлов `accounts.db*` и режим 0660.
 
 ```ini
 [Service]
-ExecStartPre=/usr/bin/chmod 2770 /var/lib/topvpn-account
+StateDirectoryMode=2770
 ```
+
+## RollyPay
+
+На Oracle включён боевой режим. Значение `ROLLYPAY_TEST_MODE=false` задано в `/etc/topvpn-account-api.env` и `/home/ubuntu/awg-bot/src/.env`. После изменения режима перезапустите обе службы. Публичный адрес https://topvpn.site/api/account/health возвращает `payments: true` и `test: false`. Режим применяется к новым счетам. Приложение получает признак тестовой оплаты из ответа API.
 
 Создание аккаунта допускает пустой Telegram ID. Промокод закрепляется при создании. Подписка распространяется на пять подключений. Для аккаунтов с оплатами или партнёрскими записями доступна приостановка с сохранением истории. Установка пароля сбрасывает текущую сессию.
 
