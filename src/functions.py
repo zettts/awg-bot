@@ -56,6 +56,8 @@ class PanelAPI:
                 if not isinstance(data, dict) or not data.get("success"):
                     logger.error("3x-ui %s %s rejected: %s", method, path, data.get("msg") if isinstance(data, dict) else data)
                     return None
+                if method == "POST" and path.startswith("/panel/api/clients/del/"):
+                    return True
                 return data.get("obj")
         except Exception:
             logger.exception("3x-ui request error: %s %s", method, path)
@@ -111,8 +113,7 @@ class PanelAPI:
         return all(updated_client.get(key) == value for key, value in changes.items())
 
     async def delete_client(self, client_id: str) -> bool:
-        await self._request("POST", "/panel/api/clients/del/" + quote(client_id, safe=""))
-        return not bool(await self.get_client(client_id))
+        return bool(await self._request("POST", "/panel/api/clients/del/" + quote(client_id, safe="")))
 
     async def traffic(self, email: str):
         return await self._request("GET", "/panel/api/clients/traffic/" + quote(email, safe=""), allow_missing=True)
@@ -199,7 +200,13 @@ async def get_global_stats() -> dict:
 async def create_static_client(profile_name: str):
     api = PanelAPI()
     try:
-        if not await api.get_client(profile_name):
+        from database import StaticProfile, Session
+        with Session() as session:
+            known = session.query(StaticProfile).filter_by(name=profile_name).first()
+        existing = await api.get_client(profile_name)
+        if existing and not known:
+            return None
+        if not existing:
             client = {
                 "email": profile_name, "subId": secrets.token_hex(8), "totalGB": 0,
                 "expiryTime": 0, "limitIp": 0, "limitHwid": 0, "tgId": 0,

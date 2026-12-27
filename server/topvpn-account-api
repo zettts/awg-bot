@@ -9,7 +9,7 @@ from email.message import EmailMessage
 from email.utils import formataddr
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import quote, unquote, urlencode, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
 
 BIND_ADDR = os.environ.get("TOPVPN_ACCOUNT_BIND", "10.10.0.1")
 PORT = int(os.environ.get("TOPVPN_ACCOUNT_PORT", "8090"))
@@ -75,6 +75,9 @@ def initialize():
     os.makedirs(os.path.dirname(DB_PATH), mode=0o700, exist_ok=True)
     with db() as connection:
         connection.executescript("""
+        CREATE TABLE IF NOT EXISTS static_profiles (
+          id INTEGER PRIMARY KEY, name TEXT, awg_config TEXT, created_at DATETIME
+        );
         CREATE TABLE IF NOT EXISTS accounts (
           id TEXT PRIMARY KEY, username TEXT NOT NULL COLLATE NOCASE UNIQUE,
           token_hash TEXT NOT NULL UNIQUE, status TEXT NOT NULL DEFAULT 'active',
@@ -743,6 +746,9 @@ def ensure_legacy_device(account):
         return
     if not record:
         return
+    with db() as connection:
+        if connection.execute("SELECT 1 FROM static_profiles WHERE name=? COLLATE NOCASE", (account["username"],)).fetchone():
+            return
     client = record.get("client", record)
     expiry = int(client.get("expiryTime") or 0) // 1000
     now = int(time.time())
@@ -775,6 +781,22 @@ def new_xui_client(email, account_id, expiry_ms, display_name="Основное 
     }
 
 
+def first_device_email(account):
+    username = account["username"]
+    with db() as connection:
+        if connection.execute("SELECT 1 FROM static_profiles WHERE name=? COLLATE NOCASE", (username,)).fetchone():
+            return f"{username}__{secrets.token_hex(6)}"
+    return username
+
+
+def verify_renewal(devices, expiry):
+    for device in devices:
+        record = xui_get_client(device["xui_email"])
+        client = record.get("client", record) if record else {}
+        if not client.get("enable") or int(client.get("expiryTime") or 0) != expiry * 1000:
+            raise RuntimeError("3x-ui client is disabled or has the wrong expiry")
+
+
 def fulfill_payment(payment_id):
     with FINALIZE_LOCK, DEVICES_LOCK:
         with db() as connection:
@@ -785,6 +807,8 @@ def fulfill_payment(payment_id):
                 return bool(payment and payment["fulfilled_at"])
             account = connection.execute("SELECT * FROM accounts WHERE id=?", (payment["account_id"],)).fetchone()
         try:
+            if not account or account["status"] != "active":
+                return False
             now = int(time.time())
             ensure_legacy_device(account)
             with db() as connection:
@@ -798,7 +822,7 @@ def fulfill_payment(payment_id):
             expiry_ms = expiry * 1000
             if not devices:
                 display_name = normalize_device_name(payment["device_name"] or "") or "Основное подключение"
-                email = account["username"]
+                email = first_device_email(account)
                 existing = xui_get_client(email)
                 if existing:
                     update_xui_client(email, expiryTime=expiry_ms, enable=True,
@@ -822,9 +846,7 @@ def fulfill_payment(payment_id):
                             "client": new_xui_client(email, account["id"], expiry_ms, device["display_name"]),
                             "inboundIds": [XUI_INBOUND_ID],
                         })
-            for device in devices:
-                if not xui_subscription(device["xui_email"]):
-                    raise RuntimeError("3x-ui client verification failed")
+            verify_renewal(devices, expiry)
             with db() as connection:
                 connection.execute("UPDATE accounts SET subscription_expires_at=?,updated_at=? WHERE id=?", (expiry,now,account["id"]))
                 connection.execute("UPDATE payments SET fulfilled_at=?,fulfillment_error=NULL,updated_at=? WHERE id=?", (now,now,payment_id))
@@ -963,7 +985,7 @@ class Handler(BaseHTTPRequestHandler):
         value = self.headers.get("Authorization", "")
         return bool(BOT_API_TOKEN and value.startswith("Bot ") and
                     hmac.compare_digest(value[4:], BOT_API_TOKEN) and
-                    self.client_address[0] in {"127.0.0.1", "::1", "10.20.0.2"})
+                    self.client_address[0] in {"127.0.0.1", "::1", "10.20.0.2", BIND_ADDR})
 
     def _account(self):
         if self._bot_authorized():
@@ -975,16 +997,16 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 return None
             with db() as connection:
-                return connection.execute("SELECT a.id,a.username,a.status,a.created_at,a.password_hash FROM accounts a JOIN telegram_links t ON t.account_id=a.id WHERE t.telegram_id=?", (telegram_id,)).fetchone()
+                return connection.execute("SELECT a.id,a.username,a.status,a.created_at,a.password_hash FROM accounts a JOIN telegram_links t ON t.account_id=a.id WHERE a.status='active' AND t.telegram_id=?", (telegram_id,)).fetchone()
         token = self._bearer()
         if len(token) < 32 or len(token) > 256:
             return None
         with db() as connection:
-            return connection.execute("SELECT id,username,status,created_at,password_hash FROM accounts WHERE token_hash=?", (token_digest(token),)).fetchone()
+            return connection.execute("SELECT id,username,status,created_at,password_hash FROM accounts WHERE status='active' AND token_hash=?", (token_digest(token),)).fetchone()
 
     def _support_admin(self):
         token = self._bearer()
-        return bool(SUPPORT_ADMIN_TOKEN and token and hmac.compare_digest(token, SUPPORT_ADMIN_TOKEN))
+        return bool(SUPPORT_ADMIN_TOKEN and token and hmac.compare_digest(token.encode(), SUPPORT_ADMIN_TOKEN.encode()))
 
     def _email_usage_admin(self):
         token = self._bearer()
@@ -1075,6 +1097,14 @@ class Handler(BaseHTTPRequestHandler):
             self._partner_get(); return
         if path == "/v1/admin/partners":
             self._partners_admin_list(); return
+        if path == "/v1/admin/users":
+            self._users_admin_list(); return
+        if path.startswith("/v1/internal/telegram/static/"):
+            self._static_export(path.rsplit("/", 1)[-1]); return
+        if path.startswith("/v1/admin/users/") and "/devices/" in path:
+            parts = path.split("/")
+            if len(parts) == 7 and parts[5] == "devices":
+                self._user_admin_export(parts[4], parts[6]); return
         if path.startswith("/v1/admin/partners/"):
             self._partner_admin_get(path[len("/v1/admin/partners/"):].strip("/")); return
         if path == "/v1/admin/email/usage":
@@ -1100,6 +1130,10 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/v1/payments/quote": self._payment_quote()
         elif path == "/v1/google-play/purchases": self._google_play_purchase()
         elif path == "/v1/admin/partners": self._partner_admin_create()
+        elif path == "/v1/admin/users":
+            with DEVICES_LOCK: self._user_admin_create()
+        elif path.startswith("/v1/admin/users/") and path.endswith("/devices"):
+            with DEVICES_LOCK: self._user_admin_device_create(path[len("/v1/admin/users/"):-len("/devices")].strip("/"))
         elif path.startswith("/v1/admin/partners/") and path.endswith("/payouts"):
             self._partner_admin_payout(path[len("/v1/admin/partners/"):-len("/payouts")].strip("/"))
         elif path == "/v1/payments": self._create_payment()
@@ -1630,7 +1664,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.UNAUTHORIZED, {"error":"invalid_credentials"}); return
         with db() as connection:
             account = connection.execute("SELECT id,username,status,created_at,password_salt,password_hash FROM accounts WHERE username=? COLLATE NOCASE", (username,)).fetchone()
-            valid = bool(account and account["password_salt"] and account["password_hash"] and hmac.compare_digest(password_digest(password,account["password_salt"]),account["password_hash"]))
+            valid = bool(account and account["status"] == "active" and account["password_salt"] and account["password_hash"] and hmac.compare_digest(password_digest(password,account["password_salt"]),account["password_hash"]))
             if not valid:
                 self._json(HTTPStatus.UNAUTHORIZED, {"error":"invalid_credentials"}); return
             token = secrets.token_urlsafe(32)
@@ -1866,7 +1900,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 if not devices:
                     display_name = device_name or "Основное подключение"
-                    email = account["username"]
+                    email = first_device_email(account)
                     if xui_get_client(email):
                         update_xui_client(email, expiryTime=granted_expiry * 1000, enable=True,
                                           comment=f"TopVPN · {display_name} · {account['id']}")
@@ -1886,9 +1920,7 @@ class Handler(BaseHTTPRequestHandler):
                                 "client": new_xui_client(device["xui_email"], account["id"], granted_expiry * 1000, device["display_name"]),
                                 "inboundIds": [XUI_INBOUND_ID],
                             })
-                for device in devices:
-                    if not xui_subscription(device["xui_email"]):
-                        raise RuntimeError("3x-ui client verification failed")
+                verify_renewal(devices, granted_expiry)
                 with db() as connection:
                     connection.execute("UPDATE accounts SET subscription_expires_at=?,updated_at=? WHERE id=?",
                                        (granted_expiry,now,account["id"]))
@@ -1933,6 +1965,8 @@ class Handler(BaseHTTPRequestHandler):
         path = urlsplit(self.path).path
         if path.startswith("/v1/admin/partners/"):
             self._partner_admin_update(path[len("/v1/admin/partners/"):].strip("/")); return
+        if path.startswith("/v1/admin/users/"):
+            with DEVICES_LOCK: self._user_admin_update(path[len("/v1/admin/users/"):].strip("/")); return
         if path == "/v1/account/password":
             self._change_password(); return
         if path.startswith("/v1/devices/"):
@@ -1950,10 +1984,282 @@ class Handler(BaseHTTPRequestHandler):
             partner_id = path[len("/v1/admin/partners/"):].strip("/")
             if partner_id and "/" not in partner_id:
                 self._partner_admin_delete(partner_id); return
+        if path.startswith("/v1/admin/users/"):
+            user_path = path[len("/v1/admin/users/"):].strip("/")
+            if "/devices/" in user_path:
+                parts = user_path.split("/")
+                if len(parts) == 3 and parts[1] == "devices":
+                    with DEVICES_LOCK: self._user_admin_device_delete(parts[0], parts[2]); return
+            if user_path and "/" not in user_path:
+                with DEVICES_LOCK: self._user_admin_delete(user_path); return
         if path.startswith("/v1/devices/"):
             with DEVICES_LOCK: self._device_delete(path[len("/v1/devices/"):].strip("/"))
             return
         self._json(HTTPStatus.NOT_FOUND, {"error":"not_found"})
+
+    def _static_export(self, profile_id):
+        if not self._bot_authorized():
+            self._json(401, {"error":"invalid_bot_token"}); return
+        with db() as connection:
+            row = connection.execute("SELECT name FROM static_profiles WHERE id=?", (profile_id,)).fetchone()
+        if not row:
+            self._json(404, {"error":"profile_not_found"}); return
+        self._export_device(row["name"], row["name"], None)
+
+    def _user_admin_export(self, account_id, device_id):
+        if not self._support_admin():
+            self._json(401, {"error":"invalid_admin_token"}); return
+        with db() as connection:
+            row = connection.execute("SELECT xui_email,display_name FROM devices WHERE id=? AND account_id=?", (device_id,account_id)).fetchone()
+        if not row:
+            self._json(404, {"error":"device_not_found"}); return
+        self._export_device(row["xui_email"], row["display_name"], account_id)
+
+    def _export_device(self, email, name, account_id):
+        try:
+            device = xui_subscription(email, name=name, account_id=account_id)
+            if not device or not device["vpnLink"] or not device["config"].lstrip().startswith("[Interface]"):
+                raise RuntimeError("Missing AWG config")
+        except Exception:
+            self._json(502, {"error":"device_unavailable","message":"Не удалось получить ключ из панели"}); return
+        self._json(200, {"device":device})
+
+    def _users_admin_list(self):
+        if not self._support_admin():
+            self._json(HTTPStatus.UNAUTHORIZED, {"error":"invalid_admin_token"}); return
+        query = urlsplit(self.path).query
+        search = (parse_qs(query).get("q", [""])[0] or "").strip()[:100]
+        with db() as connection:
+            sql = """SELECT a.id,a.username,a.status,a.created_at,a.subscription_expires_at,a.email,
+                      t.telegram_id,a.email_verified_at,a.password_hash IS NOT NULL AS has_password,
+                      (SELECT code FROM referral_attributions WHERE account_id=a.id) AS promo_code,
+                      (SELECT code FROM referral_partners WHERE account_id=a.id) AS partner_code,
+                      (SELECT count(*) FROM devices d WHERE d.account_id=a.id) device_count,
+                      (SELECT count(*) FROM payments p WHERE p.account_id=a.id) payment_count,
+                      (SELECT count(*) FROM referral_partners rp WHERE rp.account_id=a.id) is_partner
+                    FROM accounts a LEFT JOIN telegram_links t ON t.account_id=a.id"""
+            params = []
+            if search:
+                sql += " WHERE a.username LIKE ? OR a.email LIKE ? OR CAST(t.telegram_id AS TEXT) LIKE ?"
+                params = ["%" + search + "%"] * 3
+            sql += " ORDER BY a.created_at DESC,a.id"
+            rows = connection.execute(sql, params).fetchall()
+            result = []
+            for row in rows:
+                item = dict(row)
+                item["devices"] = [dict(d) for d in connection.execute(
+                    "SELECT id,display_name,xui_email,created_at FROM devices WHERE account_id=? ORDER BY created_at,rowid", (row["id"],)
+                ).fetchall()]
+                result.append(item)
+        self._json(HTTPStatus.OK, {"users":result,"deviceLimit":MAX_DEVICES})
+
+    def _user_admin_create(self):
+        if not self._support_admin():
+            self._json(HTTPStatus.UNAUTHORIZED, {"error":"invalid_admin_token"}); return
+        payload = self._read_json()
+        if payload is None:
+            self._json(HTTPStatus.BAD_REQUEST, {"error":"invalid_json"}); return
+        username = normalize_username(payload.get("username"))
+        password = payload.get("password")
+        error = username_error(username) or password_error(password)
+        if error:
+            self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error":"invalid_account","message":error}); return
+        try:
+            expiry = int(payload.get("subscriptionExpiresAt") or 0)
+            telegram_id = payload.get("telegramId")
+            if telegram_id in (None, ""):
+                telegram_id = None
+            else:
+                telegram_id = int(telegram_id)
+                if not 0 < telegram_id < 2**63:
+                    raise ValueError
+            if expiry < 0 or expiry > 4102444800:
+                raise ValueError
+        except (ValueError, TypeError):
+            self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error":"invalid_account_fields","message":"Проверьте срок подписки и Telegram ID"}); return
+        now, account_id, token = int(time.time()), str(uuid.uuid4()), secrets.token_urlsafe(32)
+        salt = secrets.token_hex(16)
+        try:
+            with db() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute("INSERT INTO accounts(id,username,token_hash,status,created_at,updated_at,password_salt,password_hash,subscription_expires_at) VALUES(?,?,?,?,?,?,?,?,?)",
+                    (account_id,username,token_digest(token),"active",now,now,salt,password_digest(password,salt),expiry))
+                code = payload.get("promoCode")
+                if code:
+                    bind_referral(connection, account_id, referral_quote(connection, 1, account_id, code, True)["partner"], now)
+                if telegram_id is not None:
+                    connection.execute("INSERT INTO telegram_links(telegram_id,account_id,created_at) VALUES(?,?,?)", (telegram_id,account_id,now))
+        except ReferralError as error:
+            self._json(422, {"error":"invalid_promo_code","message":str(error)}); return
+        except sqlite3.IntegrityError:
+            self._json(HTTPStatus.CONFLICT, {"error":"account_conflict","message":"Имя аккаунта или Telegram ID уже используется"}); return
+        self._json(HTTPStatus.CREATED, {"user":{"id":account_id,"username":username,"status":"active","created_at":now,"subscription_expires_at":expiry,"telegram_id":telegram_id,"device_count":0,"payment_count":0,"devices":[]}})
+
+    def _user_admin_update(self, account_id):
+        if not self._support_admin():
+            self._json(HTTPStatus.UNAUTHORIZED, {"error":"invalid_admin_token"}); return
+        if not account_id or "/" in account_id:
+            self._json(HTTPStatus.NOT_FOUND, {"error":"account_not_found"}); return
+        payload = self._read_json()
+        if payload is None:
+            self._json(HTTPStatus.BAD_REQUEST, {"error":"invalid_json"}); return
+        with db() as connection:
+            account = connection.execute("SELECT a.*,t.telegram_id FROM accounts a LEFT JOIN telegram_links t ON a.id=t.account_id WHERE a.id=?", (account_id,)).fetchone()
+            if not account:
+                self._json(HTTPStatus.NOT_FOUND, {"error":"account_not_found"}); return
+            devices = connection.execute("SELECT id,xui_email FROM devices WHERE account_id=?", (account_id,)).fetchall()
+        username = normalize_username(payload.get("username", account["username"]))
+        error = username_error(username)
+        if error:
+            self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error":"invalid_username","message":error}); return
+        status = str(payload.get("status", account["status"]))
+        if status not in ("active", "suspended"):
+            self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error":"invalid_status"}); return
+        try:
+            expiry = int(payload.get("subscriptionExpiresAt", account["subscription_expires_at"]))
+            telegram_id = payload.get("telegramId",account["telegram_id"])
+            if telegram_id in (None, ""):
+                telegram_id = None
+            else:
+                telegram_id = int(telegram_id)
+                if not 0 < telegram_id < 2**63:
+                    raise ValueError
+            if expiry < 0 or expiry > 4102444800:
+                raise ValueError
+        except (ValueError, TypeError):
+            self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error":"invalid_account_fields","message":"Проверьте срок подписки и Telegram ID"}); return
+        password = payload.get("password")
+        salt = secrets.token_hex(16) if password else None
+        if password:
+            error = password_error(password)
+            if error:
+                self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error":"invalid_password","message":error}); return
+        changed = []
+        try:
+            with db() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                if telegram_id != account["telegram_id"]:
+                    connection.execute("DELETE FROM telegram_links WHERE account_id=?", (account_id,))
+                    connection.execute("DELETE FROM telegram_registration_codes WHERE account_id=?", (account_id,))
+                    connection.execute("DELETE FROM telegram_link_codes WHERE account_id=?", (account_id,))
+                    if telegram_id is not None:
+                        connection.execute("INSERT INTO telegram_links VALUES(?,?,?)", (telegram_id,account_id,int(time.time())))
+                connection.execute("UPDATE accounts SET username=?,status=?,subscription_expires_at=?,updated_at=? WHERE id=?",
+                    (username,status,expiry,int(time.time()),account_id))
+                if password or status != account["status"]:
+                    connection.execute("UPDATE accounts SET token_hash=? WHERE id=?", (token_digest(secrets.token_urlsafe(32)),account_id))
+                if password:
+                    connection.execute("UPDATE accounts SET password_salt=?,password_hash=? WHERE id=?", (salt,password_digest(password,salt),account_id))
+                    connection.execute("DELETE FROM password_reset_requests WHERE account_id=?", (account_id,))
+                if expiry != account["subscription_expires_at"] or status != account["status"]:
+                    enabled = status == "active" and expiry > time.time()
+                    for device in devices:
+                        email = device["xui_email"]
+                        record = xui_get_client(email)
+                        if not record:
+                            raise RuntimeError("Missing client")
+                        old = record.get("client", record)
+                        changed.append((email, old.get("expiryTime",0),old.get("enable",True)))
+                        if not update_xui_client(email, expiryTime=expiry*1000, enable=enabled):
+                            raise RuntimeError("Missing client")
+        except Exception as error:
+            for email, previous_expiry, previous_enabled in reversed(changed):
+                try:
+                    update_xui_client(email, expiryTime=previous_expiry, enable=previous_enabled)
+                except Exception:
+                    print("Failed to restore panel client", flush=True)
+            if isinstance(error, sqlite3.IntegrityError):
+                self._json(409, {"error":"account_conflict","message":"Имя или Telegram ID уже используется"}); return
+            self._json(502, {"error":"panel_update_failed","message":"Не удалось обновить подключения в панели"}); return
+        self._json(200, {"ok":True})
+
+    def _user_admin_device_create(self, account_id):
+        if not self._support_admin():
+            self._json(HTTPStatus.UNAUTHORIZED, {"error":"invalid_admin_token"}); return
+        payload = self._read_json()
+        name = normalize_device_name(payload.get("name") if payload else None)
+        error = device_name_error(name)
+        if error:
+            self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error":"invalid_device_name","message":error}); return
+        with db() as connection:
+            account = connection.execute("SELECT id,username,status,subscription_expires_at FROM accounts WHERE id=?", (account_id,)).fetchone()
+            if not account:
+                self._json(HTTPStatus.NOT_FOUND, {"error":"account_not_found"}); return
+            count = connection.execute("SELECT count(*) FROM devices WHERE account_id=?", (account_id,)).fetchone()[0]
+            duplicate = connection.execute("SELECT 1 FROM devices WHERE account_id=? AND display_name=? COLLATE NOCASE", (account_id,name)).fetchone()
+        expiry = int(account["subscription_expires_at"] or 0)
+        if account["status"] != "active" or expiry <= int(time.time()):
+            self._json(HTTPStatus.PAYMENT_REQUIRED, {"error":"subscription_required","message":"Сначала включите аккаунт и задайте действующий срок подписки"}); return
+        if count >= MAX_DEVICES:
+            self._json(HTTPStatus.CONFLICT, {"error":"device_limit","message":"Можно создать не более 5 подключений"}); return
+        if duplicate:
+            self._json(HTTPStatus.CONFLICT, {"error":"device_name_taken","message":"Подключение с таким названием уже существует"}); return
+        email = f"{account['username']}__{secrets.token_hex(6)}"
+        created = False
+        try:
+            if xui_get_client(email):
+                raise RuntimeError("Client already exists")
+            xui_request("POST", "/panel/api/clients/add", {"client":new_xui_client(email,account_id,expiry*1000,name),"inboundIds":[XUI_INBOUND_ID]})
+            created = True
+            device_id, now = str(uuid.uuid4()), int(time.time())
+            with db() as connection:
+                connection.execute("INSERT INTO devices(id,account_id,xui_email,display_name,created_at,updated_at) VALUES(?,?,?,?,?,?)", (device_id,account_id,email,name,now,now))
+            self._json(HTTPStatus.CREATED, {"device":{"id":device_id,"display_name":name,"xui_email":email,"created_at":now}})
+        except Exception as error:
+            if created:
+                try:
+                    xui_request("POST", "/panel/api/clients/del/" + quote(email, safe=""))
+                except Exception:
+                    print("Panel rollback failed", flush=True)
+            print(f"admin user device create failed: {type(error).__name__}", flush=True)
+            self._json(HTTPStatus.BAD_GATEWAY, {"error":"device_create_failed","message":"Не удалось создать подключение в панели"})
+
+    def _user_admin_device_delete(self, account_id, device_id):
+        if not self._support_admin():
+            self._json(HTTPStatus.UNAUTHORIZED, {"error":"invalid_admin_token"}); return
+        with db() as connection:
+            device = connection.execute("SELECT * FROM devices WHERE id=? AND account_id=?", (device_id,account_id)).fetchone()
+        if not device:
+            self._json(HTTPStatus.NOT_FOUND, {"error":"device_not_found"}); return
+        try:
+            if xui_get_client(device["xui_email"]):
+                xui_request("POST", "/panel/api/clients/del/" + urllib.parse.quote(device["xui_email"], safe=""))
+            with db() as connection:
+                connection.execute("DELETE FROM devices WHERE id=?", (device_id,))
+            self._json(HTTPStatus.OK, {"deleted":True})
+        except Exception as error:
+            print(f"admin user device delete failed: {type(error).__name__}", flush=True)
+            self._json(HTTPStatus.BAD_GATEWAY, {"error":"device_delete_failed","message":"Не удалось удалить подключение в панели"})
+
+    def _user_admin_delete(self, account_id):
+        if not self._support_admin():
+            self._json(HTTPStatus.UNAUTHORIZED, {"error":"invalid_admin_token"}); return
+        with db() as connection:
+            account = connection.execute("SELECT id,username FROM accounts WHERE id=?", (account_id,)).fetchone()
+            if not account:
+                self._json(HTTPStatus.NOT_FOUND, {"error":"account_not_found"}); return
+            purchases = connection.execute("SELECT 1 FROM google_play_purchases WHERE account_id=?", (account_id,)).fetchone()
+            payments = connection.execute("SELECT count(*) FROM payments WHERE account_id=?", (account_id,)).fetchone()[0]
+            partner = connection.execute("SELECT 1 FROM referral_partners WHERE account_id=?", (account_id,)).fetchone()
+            attribution = connection.execute("SELECT 1 FROM referral_attributions WHERE account_id=?", (account_id,)).fetchone()
+            devices = connection.execute("SELECT id,xui_email FROM devices WHERE account_id=?", (account_id,)).fetchall()
+        if payments or partner or attribution or purchases:
+            self._json(HTTPStatus.CONFLICT, {"error":"account_has_history","message":"У аккаунта есть оплаты или партнёрская история. Приостановите его вместо удаления, чтобы сохранить учётные данные"}); return
+        try:
+            for device in devices:
+                if xui_get_client(device["xui_email"]):
+                    xui_request("POST", "/panel/api/clients/del/" + urllib.parse.quote(device["xui_email"], safe=""))
+            with db() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                if connection.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='users'").fetchone():
+                    connection.execute("DELETE FROM users WHERE telegram_id IN (SELECT telegram_id FROM telegram_links WHERE account_id=?) AND is_admin=0", (account_id,))
+                for table in ("telegram_links","telegram_link_codes","telegram_registration_codes"):
+                    connection.execute(f"DELETE FROM {table} WHERE account_id=?", (account_id,))
+                connection.execute("DELETE FROM accounts WHERE id=?", (account_id,))
+            self._json(HTTPStatus.OK, {"deleted":True,"username":account["username"]})
+        except Exception as error:
+            print(f"admin account delete failed: {type(error).__name__}", flush=True)
+            self._json(HTTPStatus.BAD_GATEWAY, {"error":"account_delete_failed","message":"Не удалось безопасно удалить аккаунт и его подключения"})
 
     def _support_admin_update(self, ticket_id):
         if not self._support_admin():

@@ -1,4 +1,3 @@
-import json
 import asyncio
 import logging
 import warnings
@@ -8,8 +7,7 @@ from aiogram import Bot, Dispatcher
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from handlers import setup_handlers
 from datetime import datetime, timedelta
-from functions import set_client_enabled
-from database import Session, User, init_db, get_all_users, init_default_pricing
+from database import Session, User, init_db, init_default_pricing
 
 warnings.filterwarnings("ignore", category=DeprecationWarning)
 
@@ -18,56 +16,32 @@ coloredlogs.install(level='info')
 logger = logging.getLogger(__name__)
 
 async def check_subscriptions(bot: Bot):
-    """Проверка статуса подписок"""
+    """The panel expires keys automatically. Read the shared subscription for reminders."""
+    from sqlalchemy import text
     while True:
         try:
-            now = datetime.utcnow()
-            users = await get_all_users()
-            
-            for user in users:
-                # Проверка за 1 день до окончания
-                if user.subscription_end - now < timedelta(days=1) and user.subscription_end >= now and not user.notified:
-                    try:
-                        builder = InlineKeyboardBuilder()
-                        builder.button(text="🔄 Продлить подписку", callback_data="renew_sub")
-                        await bot.send_message(
-                            user.telegram_id,
-                            "⚠️ Ваша подписка истекает через 24 часа! Продлите подписку, чтобы сохранить доступ.",
-                            reply_markup=builder.as_markup()
-                        )
-                        # Помечаем как уведомленного
-                        with Session() as session:
-                            db_user = session.query(User).filter_by(telegram_id=user.telegram_id).first()
-                            if db_user:
-                                db_user.notified = True
-                                session.commit()
-                    except Exception as e:
-                        logger.warning(f"⚠️ Notification error: {e}")
-                
-                # Проверка истечения подписки
-                if user.subscription_end <= now and user.awg_profile_data and not user.notified:
-                    try:
-                        profile = json.loads(user.awg_profile_data)
-                        client_id = profile.get("client_id")
-                        success = await set_client_enabled(client_id, False) if client_id else False
-                        if success:
-                            with Session() as session:
-                                db_user = session.query(User).filter_by(telegram_id=user.telegram_id).first()
-                                if db_user:
-                                    db_user.notified = True
-                                    session.commit()
-
-                            await bot.send_message(
-                                user.telegram_id,
-                                "❌ Ваша подписка истекла! Доступ к VPN приостановлен. Продлите подписку — конфиг останется тем же, ничего переустанавливать не нужно."
-                            )
-                        else:
-                            logger.warning(f"⚠️ Failed to disable client {client_id} in panel")
-                    except Exception as e:
-                        logger.warning(f"⚠️ Disable error: {e}")
-        except Exception as e:
-            logger.warning(f"⚠️ Subscription check error: {e}")
-        
+            with Session() as session:
+                reminders = session.execute(text("""
+                    SELECT t.telegram_id, a.id, a.subscription_expires_at
+                    FROM accounts a JOIN telegram_links t ON t.account_id=a.id
+                    WHERE a.status='active' AND a.subscription_expires_at BETWEEN unixepoch() AND unixepoch()+86400
+                    AND NOT EXISTS (SELECT 1 FROM email_notifications n WHERE n.account_id=a.id
+                        AND n.notification_type='telegram_1_day' AND n.subscription_expires_at=a.subscription_expires_at)
+                """)).all()
+            for tid, account_id, expiry in reminders:
+                try:
+                    builder = InlineKeyboardBuilder()
+                    builder.button(text="🔄 Продлить подписку", callback_data="shared:purchase")
+                    await bot.send_message(tid, "⚠️ Ваша подписка истекает менее чем через сутки.", reply_markup=builder.as_markup())
+                    with Session() as session:
+                        session.execute(text("""INSERT OR IGNORE INTO email_notifications
+                            (account_id,notification_type,subscription_expires_at,status,updated_at)
+                            VALUES (:id,'telegram_1_day',:expiry,'sent',unixepoch())"""), {"id":account_id,"expiry":expiry})
+                        session.commit()
+                except Exception:
+                    logger.warning("Could not send subscription reminder")
+        except Exception:
+            logger.exception("Subscription check failed")
         await asyncio.sleep(3600)
 
 async def update_admins_status():

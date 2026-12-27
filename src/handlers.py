@@ -16,7 +16,7 @@ from config import config
 from database import (
     StaticProfile, get_user, create_user, update_subscription, 
     get_all_users, create_static_profile, get_static_profiles, 
-    User, Session, get_user_stats as db_user_stats, delete_user,
+    User, Session, get_user_stats as db_user_stats,
     get_pricing, update_pricing_tier, calculate_final_price
 )
 from monitoring import get_ovh_stats, get_ihor_stats, get_network_stats, get_email_usage
@@ -542,11 +542,7 @@ async def _wait_and_finalize_payment(bot: Bot, telegram_id: int, payment_id: str
 
 @router.callback_query(F.data == "admin_menu")
 async def admin_menu(callback: CallbackQuery):
-    user = await get_user(callback.from_user.id)
-    if not user or not user.is_admin:
-        await callback.answer("🛑 Доступ запрещен!")
-        return
-    
+    await callback.answer()
     total, with_sub, without_sub = await db_user_stats()
     online_count = await get_online_users()
     
@@ -558,186 +554,20 @@ async def admin_menu(callback: CallbackQuery):
     )
     
     builder = InlineKeyboardBuilder()
-    builder.button(text="+ время", callback_data="admin_add_time")
-    builder.button(text="- время", callback_data="admin_remove_time")
-    builder.button(text="📋 Список пользователей", callback_data="admin_user_list")
-    builder.button(text="🗑️ Удалить пользователя", callback_data="admin_delete_user")
+    builder.button(text="👥 Пользователи", url="https://topvpn.site/users/")
+    builder.button(text="⏱️ Статические профили", callback_data="static_profiles_menu")
     builder.button(text="📊 Статистика исп. сети", callback_data="admin_network_stats")
     builder.button(text="🖥️ Мониторинг серверов", callback_data="admin_server_monitoring")
     builder.button(text="💰 Тарифы", callback_data="admin_pricing")
     builder.button(text="📢 Рассылка", callback_data="admin_send_message")
     builder.button(text="⬅️ Назад", callback_data="back_to_menu")
-    builder.adjust(2, 1, 1, 1, 1, 1, 1, 1)
-    
-    await callback.message.edit_text(text, reply_markup=builder.as_markup(), parse_mode='Markdown')
+    builder.adjust(1)
+    await callback.message.edit_text(text, reply_markup=builder.as_markup(), parse_mode="Markdown")
 
-# Обработчики для управления временем подписки
-@router.callback_query(F.data == "admin_add_time")
-async def admin_add_time_start(callback: CallbackQuery, state: FSMContext):
-    await callback.answer()  # Снимаем анимацию
-    await callback.message.answer("Введите Telegram ID пользователя:")
-    await state.set_state(AdminStates.ADD_TIME_USER)
+@router.callback_query(F.data.in_({"admin_add_time", "admin_remove_time", "admin_delete_user", "admin_user_list", "user_list_active", "user_list_inactive"}) | F.data.startswith("confirm_delete_"))
+async def old_admin_buttons(callback: CallbackQuery):
+    await admin_menu(callback)
 
-@router.message(AdminStates.ADD_TIME_USER)
-async def admin_add_time_user(message: Message, state: FSMContext):
-    try:
-        user_id = int(message.text)
-        await state.update_data(user_id=user_id)
-        await message.answer("Введите количество времени в формате:\nМесяцы Дни Часы Минуты\nПример: 1 0 0 0")
-        await state.set_state(AdminStates.ADD_TIME_AMOUNT)
-    except ValueError:
-        await message.answer("Ошибка: ID должен быть числом")
-
-@router.message(AdminStates.ADD_TIME_AMOUNT)
-async def admin_add_time_amount(message: Message, state: FSMContext):
-    data = await state.get_data()
-    user_id = data['user_id']
-    parts = message.text.split()
-    
-    if len(parts) != 4:
-        await message.answer("Ошибка: нужно ввести 4 числа")
-        return
-    
-    try:
-        months, days, hours, minutes = map(int, parts)
-        total_seconds = (
-            months * 30 * 24 * 60 * 60 +
-            days * 24 * 60 * 60 +
-            hours * 60 * 60 +
-            minutes * 60
-        )
-        
-        with Session() as session:
-            user = session.query(User).filter_by(telegram_id=user_id).first()
-            if user:
-                if user.subscription_end > datetime.utcnow():
-                    user.subscription_end += timedelta(seconds=total_seconds)
-                else:
-                    user.subscription_end = datetime.utcnow() + timedelta(seconds=total_seconds)
-                session.commit()
-                
-                
-                await message.answer(f"✅ Добавлено время пользователю {user_id}")
-            else:
-                await message.answer("❌ Пользователь не найден")
-    except Exception as e:
-        await message.answer(f"Ошибка: {str(e)}")
-    finally:
-        await state.clear()
-
-@router.callback_query(F.data == "admin_remove_time")
-async def admin_remove_time_start(callback: CallbackQuery, state: FSMContext):
-    await callback.answer()  # Снимаем анимацию
-    await callback.message.answer("Введите Telegram ID пользователя:")
-    await state.set_state(AdminStates.REMOVE_TIME_USER)
-
-@router.message(AdminStates.REMOVE_TIME_USER)
-async def admin_remove_time_user(message: Message, state: FSMContext):
-    try:
-        user_id = int(message.text)
-        await state.update_data(user_id=user_id)
-        await message.answer("Введите количество времени в формате:\nМесяцы Дни Часы Минуты\nПример: 1 0 0 0")
-        await state.set_state(AdminStates.REMOVE_TIME_AMOUNT)
-    except ValueError:
-        await message.answer("Ошибка: ID должен быть числом")
-
-@router.message(AdminStates.REMOVE_TIME_AMOUNT)
-async def admin_remove_time_amount(message: Message, state: FSMContext):
-    data = await state.get_data()
-    user_id = data['user_id']
-    parts = message.text.split()
-    
-    if len(parts) != 4:
-        await message.answer("Ошибка: нужно ввести 4 числа")
-        return
-    
-    try:
-        months, days, hours, minutes = map(int, parts)
-        total_seconds = (
-            months * 30 * 24 * 60 * 60 +
-            days * 24 * 60 * 60 +
-            hours * 60 * 60 +
-            minutes * 60
-        )
-        
-        with Session() as session:
-            user = session.query(User).filter_by(telegram_id=user_id).first()
-            if user:
-                new_end = user.subscription_end - timedelta(seconds=total_seconds)
-                # Проверяем, чтобы не ушло в прошлое
-                if new_end < datetime.utcnow():
-                    new_end = datetime.utcnow()
-                user.subscription_end = new_end
-                session.commit()
-                
-                
-                await message.answer(f"✅ Удалено время у пользователя {user_id}")
-            else:
-                await message.answer("❌ Пользователь не найден")
-    except Exception as e:
-        await message.answer(f"Ошибка: {str(e)}")
-    finally:
-        await state.clear()
-
-# Обработчики для вывода списка пользователей
-@router.callback_query(F.data == "admin_user_list")
-async def admin_user_list(callback: CallbackQuery):
-    builder = InlineKeyboardBuilder()
-    builder.button(text="✅ С подпиской", callback_data="user_list_active")
-    builder.button(text="🛑 Без подписки", callback_data="user_list_inactive")
-    builder.button(text="⏱️ Статические профили", callback_data="static_profiles_menu")
-    builder.button(text="⬅️ Назад", callback_data="admin_menu")
-    builder.adjust(1, 1, 1)
-    await callback.message.edit_text("**Выберите фильтр**", reply_markup=builder.as_markup(), parse_mode='Markdown')
-
-@router.callback_query(F.data == "user_list_active")
-async def handle_user_list_active(callback: CallbackQuery):
-    users = await get_all_users(with_subscription=True)
-    await callback.answer()
-    if not users:
-        await callback.answer("Нет пользователей с активной подпиской")
-        return
-    
-    text = "👤 <b>Пользователи с активной подпиской:</b>\n\n"
-    for user in users:
-        expire_date = user.subscription_end.strftime("%d.%m.%Y %H:%M")
-        username = f"@{user.username}" if user.username else "none"
-        user_line = f"• {user.full_name} ({username} | <code>{user.telegram_id}</code>) - до <code>{expire_date}</code>\n"
-        
-        # Если текст становится слишком длинным, отправляем текущую часть и начинаем новую
-        if len(text) + len(user_line) > MAX_MESSAGE_LENGTH:
-            await callback.message.answer(text, parse_mode="HTML")
-            text = "👤 <b>Пользователи с активной подпиской (продолжение):</b>\n\n"
-        
-        text += user_line
-    
-    # Отправляем оставшуюся часть текста
-    await callback.message.answer(text, parse_mode="HTML")
-
-@router.callback_query(F.data == "user_list_inactive")
-async def handle_user_list_inactive(callback: CallbackQuery):
-    await callback.answer()
-    users = await get_all_users(with_subscription=False)
-    if not users:
-        await callback.answer("Нет пользователей без подписки")
-        return
-    
-    text = "👤 <b>Пользователи без подписки:</b>\n\n"
-    for user in users:
-        username = f"@{user.username}" if user.username else "none"
-        user_line = f"• {user.full_name} ({username} | <code>{user.telegram_id}</code>)\n"
-        
-        # Если текст становится слишком длинным, отправляем текущую часть и начинаем новую
-        if len(text) + len(user_line) > MAX_MESSAGE_LENGTH:
-            await callback.message.answer(text, parse_mode="HTML")
-            text = "👤 <b>Пользователи без подписки (продолжение):</b>\n\n"
-        
-        text += user_line
-    
-    # Отправляем оставшуюся часть текста
-    await callback.message.answer(text, parse_mode="HTML")
-
-# Обработчики для рассылки сообщений
 @router.callback_query(F.data == "admin_send_message")
 async def admin_send_message_start(callback: CallbackQuery, state: FSMContext):
     builder = InlineKeyboardBuilder()
@@ -760,7 +590,7 @@ async def admin_send_message_target(callback: CallbackQuery, state: FSMContext):
     await callback.message.answer("Введите сообщение для рассылки:")
     await state.set_state(AdminStates.SEND_MESSAGE)
 
-@router.message(AdminStates.SEND_MESSAGE)
+@router.message(F.from_user.id.in_(config.ADMINS), F.chat.type == "private", AdminStates.SEND_MESSAGE)
 async def admin_send_message(message: Message, state: FSMContext, bot: Bot):
     data = await state.get_data()
     target = data['target']
@@ -796,10 +626,11 @@ async def admin_send_message(message: Message, state: FSMContext, bot: Bot):
 # Остальные обработчики остаются без изменений
 @router.callback_query(F.data == "static_profiles_menu")
 async def static_profiles_menu(callback: CallbackQuery):
+    await callback.answer()
     builder = InlineKeyboardBuilder()
     builder.button(text="🆕 Добавить статический профиль", callback_data="static_profile_add")
     builder.button(text="📋 Вывести статические профили", callback_data="static_profile_list")
-    builder.button(text="⬅️ Назад", callback_data="admin_user_list")
+    builder.button(text="⬅️ Назад", callback_data="admin_menu")
     builder.adjust(1)
     await callback.message.edit_text("**Выберите действие**", reply_markup=builder.as_markup(), parse_mode='Markdown')
 
@@ -809,7 +640,7 @@ async def static_profile_add(callback: CallbackQuery, state: FSMContext):
     await callback.message.answer("Введите имя для статического профиля:")
     await state.set_state(AdminStates.CREATE_STATIC_PROFILE)
 
-@router.message(AdminStates.CREATE_STATIC_PROFILE)
+@router.message(F.from_user.id.in_(config.ADMINS), F.chat.type == "private", AdminStates.CREATE_STATIC_PROFILE)
 async def process_static_profile_name(message: Message, state: FSMContext):
     profile_name = (message.text or "").strip()
     if not profile_name or len(profile_name) > 64 or any(ord(c) < 32 for c in profile_name):
@@ -822,21 +653,35 @@ async def process_static_profile_name(message: Message, state: FSMContext):
             await state.clear()
             return
 
-        config_file = BufferedInputFile(profile_data["config"].encode("utf-8"), filename=f"{profile_name}.conf")
         profile_id = await create_static_profile(profile_name, profile_data["config"])
-        builder = InlineKeyboardBuilder()
-        builder.button(text="🗑️ Удалить", callback_data=f"delete_static_{profile_id}")
-        await message.answer_document(
-            document=config_file,
-            caption=f"Профиль создан: {profile_name}",
-            reply_markup=builder.as_markup(),
-        )
-        await message.answer(f"<pre>{html.escape(profile_data['vpn_link'])}</pre>", parse_mode="HTML")
+        await send_static_profile(message, profile_id, profile_name)
     except Exception:
         logger.exception("Static profile creation failed for %s", profile_name)
         await message.answer("Ошибка при создании профиля. Подробности записаны в журнал awgbot.")
     finally:
         await state.clear()
+
+async def send_static_profile(message, profile_id, name):
+    from shared_account import api, APIError
+    try:
+        result = await api(message.chat.id, "GET", f"/internal/telegram/static/{profile_id}")
+    except APIError:
+        await message.answer(f"Не удалось получить ключ «{name}» из панели. Повторите позже.")
+        return
+    device = result["device"]
+    filename = re.sub(r"[^\w.-]+", "_", name).strip("._-")[:48] or f"static-{profile_id}"
+    builder = InlineKeyboardBuilder()
+    builder.button(text="🗑️ Удалить", callback_data=f"delete_static_{profile_id}")
+    await message.answer_document(
+        document=BufferedInputFile(device["config"].encode(), filename=f"{filename}.conf"),
+        caption=f"Профиль «{name}»",
+        reply_markup=builder.as_markup(),
+    )
+    if len(device["vpnLink"]) > 4000:
+        await message.answer_document(BufferedInputFile(device["vpnLink"].encode(), filename=f"{filename}.vpn"))
+    else:
+        await message.answer(f"<pre>{html.escape(device['vpnLink'])}</pre>", parse_mode="HTML")
+
 
 @router.callback_query(F.data == "static_profile_list")
 async def static_profile_list(callback: CallbackQuery):
@@ -844,43 +689,9 @@ async def static_profile_list(callback: CallbackQuery):
     profiles = await get_static_profiles()
     if not profiles:
         await callback.message.answer("Нет статических профилей")
-        return
-    
     for profile in profiles:
-        builder = InlineKeyboardBuilder()
-        builder.button(text="🗑️ Удалить", callback_data=f"delete_static_{profile.id}")
-        safe_name = profile.name or f"Профиль {profile.id}"
-        safe_filename = re.sub(r"[^A-Za-z0-9_.-]+", "_", safe_name).strip("._-")[:48]
-        if not safe_filename:
-            safe_filename = f"static-profile-{profile.id}"
-        
-        # Генерация QR-кода локально
-        qr = qrcode.QRCode(version=1, box_size=10, border=5)
-        qr.add_data(profile.awg_config)
-        qr.make(fit=True)
-        img = qr.make_image(fill_color="black", back_color="white")
-        
-        # Сохранение в буфер
-        img_byte_arr = io.BytesIO()
-        img.save(img_byte_arr, format='PNG')
-        img_byte_arr.seek(0)
-        photo = BufferedInputFile(img_byte_arr.getvalue(), filename="qr.png")
-        
-        await callback.message.answer_photo(
-            photo=photo,
-            caption=f"<b>{html.escape(safe_name)}</b>",
-            reply_markup=builder.as_markup(), 
-            parse_mode="HTML",
-        )
-        config_file = BufferedInputFile(
-            profile.awg_config.encode("utf-8"),
-            filename=f"{safe_filename}.conf",
-        )
-        await callback.message.answer_document(
-            document=config_file,
-            caption=f"Конфигурация профиля «{html.escape(safe_name)}»",
-            parse_mode="HTML",
-        )
+        await send_static_profile(callback.message, profile.id, profile.name)
+
 
 @router.callback_query(F.data.startswith("delete_static_"))
 async def handle_delete_static_profile(callback: CallbackQuery):
@@ -895,7 +706,8 @@ async def handle_delete_static_profile(callback: CallbackQuery):
             
             success = await delete_client_by_name(profile.name)
             if not success:
-                logger.error(f"🛑 Ошибка удаления клиента из инбаунда: {profile.name}")
+                await callback.answer("Панель не подтвердила удаление. Повторите позже.", show_alert=True)
+                return
             
             session.delete(profile)
             session.commit()
@@ -1044,99 +856,11 @@ async def network_stats(callback: CallbackQuery):
     builder.adjust(1, 1)
     await callback.message.edit_text(text, parse_mode='Markdown', reply_markup=builder.as_markup())
 
-@router.callback_query(F.data == "admin_delete_user")
-async def admin_delete_user_start(callback: CallbackQuery, state: FSMContext):
-    """Начало процесса удаления пользователя"""
-    await callback.answer()
-    await callback.message.answer("🗑️ **Удаление пользователя**\n\nВведите Telegram ID пользователя для удаления:", parse_mode='Markdown')
-    await state.set_state(AdminStates.DELETE_USER)
-
-@router.message(AdminStates.DELETE_USER)
-async def admin_delete_user_process(message: Message, state: FSMContext):
-    """Обработка ввода Telegram ID для удаления"""
-    try:
-        telegram_id = int(message.text)
-        
-        # Проверяем существование пользователя
-        user = await get_user(telegram_id)
-        
-        if not user:
-            await message.answer(f"❌ Пользователь с Telegram ID `{telegram_id}` не найден")
-            await state.clear()
-            return
-        
-        # Подтверждение удаления
-        username = f"@{user.username}" if user.username else "отсутствует"
-        text = (
-            f"⚠️ **Подтвердите удаление:**\n\n"
-            f"👤 **Имя:** `{user.full_name}`\n"
-            f"📱 **Username:** `{username}`\n"
-            f"🆔 **Telegram ID:** `{user.telegram_id}`\n"
-            f"📅 **Регистрация:** `{user.registration_date.strftime('%d-%m-%Y %H:%M')}`\n"
-            f"⏰ **Подписка до:** `{user.subscription_end.strftime('%d-%m-%Y %H:%M')}`\n"
-            f"🔧 **Профиль:** `{'Есть' if user.awg_profile_data else 'Нет'}`\n\n"
-            f"❗️ **Это действие необратимо!**"
-        )
-        
-        builder = InlineKeyboardBuilder()
-        builder.button(text="✅ Подтвердить удаление", callback_data=f"confirm_delete_{telegram_id}")
-        builder.button(text="❌ Отмена", callback_data="admin_menu")
-        builder.adjust(1)
-        
-        await message.answer(text, parse_mode='Markdown', reply_markup=builder.as_markup())
-        await state.clear()
-        
-    except ValueError:
-        await message.answer("❌ Ошибка: Telegram ID должен быть числом")
-    except Exception as e:
-        logger.error(f"🛑 Error in admin_delete_user_process: {e}")
-        await message.answer(f"❌ Ошибка: {str(e)}")
-        await state.clear()
-
-@router.callback_query(F.data.startswith("confirm_delete_"))
-async def admin_confirm_delete_user(callback: CallbackQuery):
-    """Подтверждение и удаление пользователя"""
-    await callback.answer()
-    
-    try:
-        telegram_id = int(callback.data.split("_")[2])
-        
-        # Удаляем пользователя
-        result = await delete_user(telegram_id)
-        
-        if result:
-            text = (
-                f"✅ **Пользователь удалён**\n\n"
-                f"🆔 Telegram ID: `{telegram_id}`\n\n"
-                f"Профиль в AWG-Easy также был удалён (если существовал)."
-            )
-        else:
-            text = (
-                f"❌ **Ошибка удаления**\n\n"
-                f"🆔 Telegram ID: `{telegram_id}`\n\n"
-                f"Пользователь не найден в базе данных."
-            )
-        
-        builder = InlineKeyboardBuilder()
-        builder.button(text="⬅️ В админ-меню", callback_data="admin_menu")
-        
-        await callback.message.edit_text(text, parse_mode='Markdown', reply_markup=builder.as_markup())
-        
-    except Exception as e:
-        logger.error(f"🛑 Error in admin_confirm_delete_user: {e}")
-        await callback.message.answer(f"❌ Ошибка при удалении: {str(e)}")
-
-@router.callback_query(F.data == "back_to_menu")
-async def back_to_menu(callback: CallbackQuery, bot: Bot):
-    await callback.answer()
-    if callback.message.photo or callback.message.document:
-        await callback.message.delete()
-        await show_menu(bot, callback.from_user.id)
-    else:
-        await show_menu(bot, callback.from_user.id, callback.message.message_id)
-
 def setup_handlers(dp: Dispatcher):
     from shared_account import router as shared_router
+    admin = F.from_user.id.in_(config.ADMINS) & (F.message.chat.type == "private")
+    admin_actions = F.data.regexp(r"^(admin_|static_|delete_static_|edit_price_|confirm_delete_|user_list_|target_)")
+    router.callback_query.filter(~admin_actions | admin)
     dp.include_router(shared_router)
     dp.include_router(router)
     logger.info("✅ Handlers setup completed")
@@ -1213,7 +937,7 @@ async def edit_price_start(callback: CallbackQuery, state: FSMContext):
     )
 
 
-@router.message(AdminStates.EDIT_PRICING)
+@router.message(F.from_user.id.in_(config.ADMINS), F.chat.type == "private", AdminStates.EDIT_PRICING)
 async def edit_price_process(message: Message, state: FSMContext):
     """Обработка введённой новой цены"""
     data = await state.get_data()

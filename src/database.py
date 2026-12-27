@@ -1,4 +1,4 @@
-from sqlalchemy import create_engine, Column, Integer, String, DateTime, Boolean, func
+from sqlalchemy import text, create_engine, Column, Integer, String, DateTime, Boolean, func
 from sqlalchemy.orm import declarative_base, sessionmaker
 from datetime import datetime, timedelta
 import logging
@@ -107,13 +107,20 @@ async def update_subscription(telegram_id: int, months: int):
 
 async def get_all_users(with_subscription: bool = None):
     with Session() as session:
-        query = session.query(User)
-        if with_subscription is not None:
-            if with_subscription:
-                query = query.filter(User.subscription_end > datetime.utcnow())
-            else:
-                query = query.filter(User.subscription_end <= datetime.utcnow())
-        return query.all()
+        rows = session.execute(text("""
+            SELECT t.telegram_id, a.username, a.subscription_expires_at, a.status,
+                   COALESCE(u.full_name, a.username) AS full_name
+            FROM telegram_links t JOIN accounts a ON a.id=t.account_id
+            LEFT JOIN users u ON u.telegram_id=t.telegram_id
+        """)).mappings()
+        result = []
+        for row in rows:
+            expiry = datetime.utcfromtimestamp(row["subscription_expires_at"] or 0)
+            active = row["status"] == "active" and expiry > datetime.utcnow()
+            if with_subscription is None or active == with_subscription:
+                result.append(User(telegram_id=row["telegram_id"], username=row["username"],
+                                   full_name=row["full_name"], subscription_end=expiry))
+        return result
 
 async def create_static_profile(name: str, awg_config: str):
     with Session() as session:
@@ -139,10 +146,11 @@ async def get_static_profiles():
 
 async def get_user_stats():
     with Session() as session:
-        total = session.query(func.count(User.id)).scalar()
-        with_sub = session.query(func.count(User.id)).filter(User.subscription_end > datetime.utcnow()).scalar()
-        without_sub = total - with_sub
-        return total, with_sub, without_sub
+        total, active = session.execute(text("""
+            SELECT count(*), count(CASE WHEN status='active' AND subscription_expires_at>unixepoch() THEN 1 END)
+            FROM accounts
+        """)).one()
+        return total, active, total - active
 
 async def get_users_with_profiles():
     """Получает всех пользователей с профилями"""

@@ -6,14 +6,12 @@ from datetime import datetime, timezone
 
 import aiohttp
 from aiogram import Router, F
-from aiogram.dispatcher.event.bases import SkipHandler
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import Message, CallbackQuery, BufferedInputFile
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from config import config
-from database import get_user
 
 router = Router(name="shared_account")
 BASE = os.getenv("TOPVPN_ACCOUNT_API_URL", "http://10.20.0.2:8090/v1").rstrip("/")
@@ -75,18 +73,14 @@ def keyboard(account=None):
     return kb
 
 
-async def account_for(tid, legacy=True):
+async def account_for(tid):
     result = await api(tid, "GET", "/account")
-    if not result and legacy:
-        user = await get_user(tid)
-        if user and user.awg_profile_data:
-            raise SkipHandler()
     return result["account"] if result else None
 
 
 async def show(message, tid, edit=False, account=None):
     if account is None:
-        account = await account_for(tid, legacy=False)
+        account = await account_for(tid)
     if account:
         expiry = account.get("subscriptionExpiresAt", 0)
         until = datetime.fromtimestamp(expiry, timezone.utc).strftime("%d.%m.%Y %H:%M UTC") if expiry else "нет подписки"
@@ -152,10 +146,10 @@ async def actions(callback: CallbackQuery, state: FSMContext):
         action = parts[1]
         if action not in {"menu", "add", "guest", "signup", "register", "purchase"} and len(parts) != 3:
             return
-        account = await account_for(tid, legacy=False)
+        account = await account_for(tid)
         if action in {"guest", "signup"} and not account:
             await api(tid, "POST", "/internal/telegram/create", {"telegramId":tid})
-            account = await account_for(tid, legacy=False)
+            account = await account_for(tid)
             if not account:
                 raise APIError("Не удалось создать профиль. Попробуйте ещё раз.")
             if action == "guest":
