@@ -3,7 +3,7 @@ import html
 import io
 import os
 import re
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import aiohttp
 from aiogram import Router, F
@@ -74,6 +74,7 @@ def keyboard(account=None):
             kb.button(text="➕ Добавить подключение", callback_data="shared:add")
         kb.button(text="🔄 Обновить", callback_data="shared:menu")
         kb.button(text="💳 Оплатить / продлить", callback_data="shared:purchase")
+        kb.button(text="⚙️ Автопродление", callback_data="shared:recurring")
         kb.button(text="Ввести промокод", callback_data="shared:promo")
         if not account.get("hasPassword"):
             kb.button(text="Создать вход на сайте", callback_data="shared:register")
@@ -140,7 +141,7 @@ async def mini_app_checkout(message, state, match):
                  "macos":"macOS", "linux":"Linux", "renew":"Основное подключение"}
         await state.update_data(first_device_name=names[platform])
     kb = InlineKeyboardBuilder()
-    kb.button(text=f"Перейти к оплате {quote['amount']} ₽", callback_data=f"shared:buy:{months}")
+    kb.button(text="Посмотреть условия подписки", callback_data=f"shared:buy:{months}")
     kb.button(text="Выбрать другой тариф", callback_data="shared:purchase")
     kb.button(text="Кабинет", callback_data="shared:menu")
     kb.adjust(1)
@@ -219,10 +220,10 @@ async def actions(callback: CallbackQuery, state: FSMContext):
         return
     try:
         parts = callback.data.split(":")
-        if len(parts) < 2 or parts[1] not in {"menu", "add", "guest", "signup", "register", "purchase", "promo", "buy", "payment", "device", "rename", "key", "conf", "delete", "confirm"}:
+        if len(parts) < 2 or parts[1] not in {"menu", "add", "guest", "signup", "register", "purchase", "promo", "buy", "trialconfirm", "recurring", "cancelrecurring", "payment", "device", "rename", "key", "conf", "delete", "confirm"}:
             return
         action = parts[1]
-        if action not in {"menu", "add", "guest", "signup", "register", "purchase", "promo"} and len(parts) != 3:
+        if action not in {"menu", "add", "guest", "signup", "register", "purchase", "promo", "recurring", "cancelrecurring"} and len(parts) != 3:
             return
         account = await account_for(tid)
         if action == "promo":
@@ -272,11 +273,63 @@ async def actions(callback: CallbackQuery, state: FSMContext):
                 await state.set_state(PurchaseForm.first_device_name)
                 await callback.message.answer("Сначала задайте название первого подключения, затем выберите тариф.")
                 return
-            result = await api(tid, "POST", "/payments", {"months":int(parts[2]), "deviceName":device_name})
+            quote = (await api(tid, "POST", "/payments/quote", {"months":int(parts[2])}))["quote"]
+            await state.update_data(trial_months=int(parts[2]), trial_first=quote["amount"], trial_regular=quote["baseAmount"],
+                                    trial_device=device_name or "Основное подключение")
+            date = (datetime.now(timezone.utc) + timedelta(days=7)).strftime("%d.%m.%Y")
+            kb = InlineKeyboardBuilder()
+            kb.button(text="Согласен, привязать счёт", callback_data="shared:trialconfirm:"+parts[2])
+            kb.button(text="Выбрать другой тариф", callback_data="shared:purchase")
+            kb.button(text="Отмена", callback_data="shared:menu"); kb.adjust(1)
+            await callback.message.answer(
+                f"7 дней бесплатно после привязки счёта СБП. Сегодня — 0 ₽. "
+                f"Через 7 дней, ориентировочно {date}, спишется {quote['amount']} ₽. "
+                f"Затем каждые {parts[2]} мес. — {quote['baseAmount']} ₽. "
+                "Промокод действует только на первое списание. Автопродление можно отменить в боте или кабинете до списания. "
+                "Точную дату покажем после привязки. Нажимая «Согласен», вы подтверждаете эти условия.", reply_markup=kb.as_markup())
+            return
+        if action == "trialconfirm":
+            purchase_data = await state.get_data()
+            if parts[2] not in {"1", "3", "6", "12"} or purchase_data.get("trial_months") != int(parts[2]):
+                raise APIError("Выберите тариф и подтвердите условия заново.")
+            result = await api(tid, "POST", "/recurring", {"months":int(parts[2]),
+                "deviceName":purchase_data["trial_device"], "consent":True,
+                "expectedFirstAmount":purchase_data["trial_first"], "expectedRegularAmount":purchase_data["trial_regular"]})
+            sub = result["subscription"]
             await state.clear()
-            kb = InlineKeyboardBuilder(); kb.button(text=f"Оплатить {result['amount']} ₽", url=result["payUrl"])
-            kb.button(text="Проверить оплату", callback_data="shared:payment:"+result["paymentId"]); kb.adjust(1)
-            await callback.message.answer(("Тестовая оплата: реальные деньги не списываются.\n" if result.get("test") else "") + "После оплаты вернитесь в бот и нажмите «Проверить оплату».", reply_markup=kb.as_markup())
+            kb = InlineKeyboardBuilder(); kb.button(text="Привязать счёт СБП", url=sub["payUrl"])
+            kb.button(text="Проверить привязку", callback_data="shared:recurring"); kb.adjust(1)
+            await callback.message.answer("Привязка бесплатна. Подтвердите её в банке, затем вернитесь и проверьте статус.", reply_markup=kb.as_markup())
+            return
+        if action == "recurring":
+            result = await api(tid, "GET", "/recurring")
+            sub = result.get("subscription")
+            if not sub:
+                await callback.message.answer("Автопродление пока не настроено."); return
+            kb = InlineKeyboardBuilder()
+            if sub["status"] == "binding" and sub.get("payUrl"):
+                kb.button(text="Продолжить привязку", url=sub["payUrl"])
+            if sub["status"] in {"binding", "trial", "active"}:
+                kb.button(text="Отменить автопродление", callback_data="shared:cancelrecurring")
+            kb.button(text="Обновить", callback_data="shared:recurring"); kb.button(text="Кабинет", callback_data="shared:menu"); kb.adjust(1)
+            if sub["status"] == "binding":
+                text = "Ожидаем подтверждение привязки счёта в банке."
+            elif sub["status"] in {"trial", "active"}:
+                date = datetime.fromtimestamp(sub["nextChargeAt"], timezone.utc).strftime("%d.%m.%Y %H:%M UTC")
+                amount = sub["firstAmount"] if sub["status"] == "trial" else sub["regularAmount"]
+                text = f"Следующее списание: {date} — {amount} ₽. Далее каждые {sub['months']} мес. — {sub['regularAmount']} ₽."
+            elif sub["status"] == "cancel_pending":
+                text = "Ожидаем подтверждение отмены банком. Уже отправленное списание может завершиться."
+            else:
+                text = "Автопродление отключено. Доступ сохранится до конца оплаченного или пробного периода."
+            await callback.message.answer(text, reply_markup=kb.as_markup())
+            return
+        if action == "cancelrecurring":
+            result = await api(tid, "POST", "/recurring/cancel", {})
+            status = result["subscription"]["status"]
+            text = "Автопродление отключено." if status == "cancelled" else "Запрос на отмену отправлен, ждём подтверждения банка."
+            kb = InlineKeyboardBuilder(); kb.button(text="Проверить статус", callback_data="shared:recurring")
+            await callback.message.answer(text, reply_markup=kb.as_markup())
             return
         if action == "payment":
             result = await api(tid, "GET", "/payments/"+parts[2]); payment = result["payment"]

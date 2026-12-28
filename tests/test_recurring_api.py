@@ -177,7 +177,8 @@ class RecurringApiTests(unittest.TestCase):
                 connection.close()
                 return result
             try:
-                status, body = post('/v1/recurring', {'months': 1, 'deviceName': 'phone', 'consent': True})
+                status, body = post('/v1/recurring', {'months': 1, 'deviceName': 'phone', 'consent': True,
+                                                       'expectedFirstAmount': 300, 'expectedRegularAmount': 300})
                 self.assertEqual(status, 200)
                 self.assertEqual(body['subscription']['firstAmount'], 300)
                 self.assertEqual(body['subscription']['payUrl'], 'https://pay.example/bind')

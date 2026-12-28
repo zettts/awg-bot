@@ -1621,6 +1621,11 @@ class Handler(BaseHTTPRequestHandler):
                     quote = referral_quote(connection, months, account["id"],
                                            payload.get("promoCode") or payload.get("referralCode") or "",
                                            explicit=bool(payload.get("promoCode")))
+                    if (type(payload.get("expectedFirstAmount")) is not int or
+                        type(payload.get("expectedRegularAmount")) is not int or
+                        payload["expectedFirstAmount"] != quote["amount"] or
+                        payload["expectedRegularAmount"] != quote["baseAmount"]):
+                        self._json(409, {"error": "price_changed", "message": "Цена изменилась. Проверьте условия и подтвердите снова."}); return
                     partner = quote["partner"]
                     subscription, created = recurring_ledger.create_binding(
                         connection, subscription_id=str(uuid.uuid4()), account_id=account["id"],
