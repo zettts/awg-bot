@@ -275,15 +275,16 @@ async def actions(callback: CallbackQuery, state: FSMContext):
                 return
             quote = (await api(tid, "POST", "/payments/quote", {"months":int(parts[2])}))["quote"]
             await state.update_data(trial_months=int(parts[2]), trial_first=quote["amount"], trial_regular=quote["baseAmount"],
-                                    trial_device=device_name or "Основное подключение")
+                                    trial_available=quote["trialAvailable"], trial_device=device_name or "Основное подключение")
             date = (datetime.now(timezone.utc) + timedelta(days=7)).strftime("%d.%m.%Y")
             kb = InlineKeyboardBuilder()
             kb.button(text="Согласен, привязать счёт", callback_data="shared:trialconfirm:"+parts[2])
             kb.button(text="Выбрать другой тариф", callback_data="shared:purchase")
             kb.button(text="Отмена", callback_data="shared:menu"); kb.adjust(1)
+            first_text = (f"7 дней бесплатно после привязки счёта СБП. Сегодня — 0 ₽. Через 7 дней, ориентировочно {date}, спишется {quote['amount']} ₽. "
+                          if quote["trialAvailable"] else f"Пробный период уже использован. После привязки счёта СБП спишется {quote['amount']} ₽. ")
             await callback.message.answer(
-                f"7 дней бесплатно после привязки счёта СБП. Сегодня — 0 ₽. "
-                f"Через 7 дней, ориентировочно {date}, спишется {quote['amount']} ₽. "
+                first_text +
                 f"Затем каждые {parts[2]} мес. — {quote['baseAmount']} ₽. "
                 "Промокод действует только на первое списание. Автопродление можно отменить в боте или кабинете до списания. "
                 "Точную дату покажем после привязки. Нажимая «Согласен», вы подтверждаете эти условия.", reply_markup=kb.as_markup())
@@ -294,7 +295,8 @@ async def actions(callback: CallbackQuery, state: FSMContext):
                 raise APIError("Выберите тариф и подтвердите условия заново.")
             result = await api(tid, "POST", "/recurring", {"months":int(parts[2]),
                 "deviceName":purchase_data["trial_device"], "consent":True,
-                "expectedFirstAmount":purchase_data["trial_first"], "expectedRegularAmount":purchase_data["trial_regular"]})
+                "expectedFirstAmount":purchase_data["trial_first"], "expectedRegularAmount":purchase_data["trial_regular"],
+                "expectedTrialAvailable":purchase_data["trial_available"]})
             sub = result["subscription"]
             await state.clear()
             kb = InlineKeyboardBuilder(); kb.button(text="Привязать счёт СБП", url=sub["payUrl"])
@@ -313,10 +315,14 @@ async def actions(callback: CallbackQuery, state: FSMContext):
                 kb.button(text="Отменить автопродление", callback_data="shared:cancelrecurring")
             kb.button(text="Обновить", callback_data="shared:recurring"); kb.button(text="Кабинет", callback_data="shared:menu"); kb.adjust(1)
             if sub["status"] == "binding":
-                text = "Ожидаем подтверждение привязки счёта в банке."
+                text = "Ожидаем подтверждение привязки счёта в банке." + (" После привязки начнутся 7 бесплатных дней." if sub.get("trialEligible") else " После привязки начнётся первое списание.")
+            elif sub.get("billingStatus") in {"failed", "review"}:
+                text = "Списание не завершено. Обратитесь в поддержку для уточнения статуса."
+            elif sub["status"] == "trial" and not sub.get("trialReady"):
+                text = "Счёт привязан, подключение подготавливается. Обновите статус через несколько секунд."
             elif sub["status"] in {"trial", "active"}:
                 date = datetime.fromtimestamp(sub["nextChargeAt"], timezone.utc).strftime("%d.%m.%Y %H:%M UTC")
-                amount = sub["firstAmount"] if sub["status"] == "trial" else sub["regularAmount"]
+                amount = sub["firstAmount"] if sub.get("firstCharge") else sub["regularAmount"]
                 text = f"Следующее списание: {date} — {amount} ₽. Далее каждые {sub['months']} мес. — {sub['regularAmount']} ₽."
             elif sub["status"] == "cancel_pending":
                 text = "Ожидаем подтверждение отмены банком. Уже отправленное списание может завершиться."

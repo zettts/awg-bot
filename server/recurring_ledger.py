@@ -30,7 +30,7 @@ def initialize(connection):
     connection.executescript("""
         CREATE TABLE IF NOT EXISTS recurring_subscriptions (
             id TEXT PRIMARY KEY,
-            account_id TEXT NOT NULL UNIQUE REFERENCES accounts(id),
+            account_id TEXT NOT NULL REFERENCES accounts(id),
             provider_id TEXT UNIQUE,
             provider_url TEXT,
             status TEXT NOT NULL CHECK(status IN
@@ -45,6 +45,8 @@ def initialize(connection):
             consent_at INTEGER NOT NULL,
             trial_started_at INTEGER,
             trial_fulfilled_at INTEGER,
+            trial_eligible INTEGER NOT NULL DEFAULT 1,
+            first_charge_due_at INTEGER,
             next_charge_at INTEGER,
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL
@@ -66,6 +68,12 @@ def initialize(connection):
         );
         CREATE INDEX IF NOT EXISTS idx_recurring_due
             ON recurring_subscriptions(status,next_charge_at);
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_recurring_open_account
+            ON recurring_subscriptions(account_id) WHERE status != 'cancelled';
+        CREATE TABLE IF NOT EXISTS recurring_trial_history (
+            account_id TEXT PRIMARY KEY REFERENCES accounts(id),
+            started_at INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS recurring_callback_events (
             digest TEXT PRIMARY KEY,
             payment_id TEXT NOT NULL,
@@ -80,6 +88,10 @@ def initialize(connection):
         connection.execute("ALTER TABLE recurring_subscriptions ADD COLUMN trial_fulfilled_at INTEGER")
     if "commission_percent" not in subscription_columns:
         connection.execute("ALTER TABLE recurring_subscriptions ADD COLUMN commission_percent INTEGER NOT NULL DEFAULT 0")
+    if "trial_eligible" not in subscription_columns:
+        connection.execute("ALTER TABLE recurring_subscriptions ADD COLUMN trial_eligible INTEGER NOT NULL DEFAULT 1")
+    if "first_charge_due_at" not in subscription_columns:
+        connection.execute("ALTER TABLE recurring_subscriptions ADD COLUMN first_charge_due_at INTEGER")
     columns = {row[1] for row in connection.execute("PRAGMA table_info(recurring_debits)")}
     if "fulfilled_at" not in columns:
         connection.execute("ALTER TABLE recurring_debits ADD COLUMN fulfilled_at INTEGER")
@@ -92,12 +104,24 @@ def confirm_binding(connection, subscription_id, provider_state, billing_status,
     """Start trial once, only after the provider confirms binding."""
     if provider_state != "active" or billing_status != "enabled":
         return False
-    result = connection.execute("""
-        UPDATE recurring_subscriptions
-           SET status='trial', trial_started_at=?, next_charge_at=?, updated_at=?
-         WHERE id=? AND status='binding' AND trial_started_at IS NULL
-    """, (now, now + TRIAL_SECONDS, now, subscription_id))
+    row = connection.execute("SELECT * FROM recurring_subscriptions WHERE id=? AND status='binding'", (subscription_id,)).fetchone()
+    if not row:
+        return False
+    eligible = bool(row['trial_eligible']) and trial_available(connection, row['account_id'])
+    if eligible:
+        connection.execute("INSERT INTO recurring_trial_history(account_id,started_at) VALUES(?,?)", (row['account_id'], now))
+        result = connection.execute("""UPDATE recurring_subscriptions SET status='trial',trial_started_at=?,
+            first_charge_due_at=?,next_charge_at=?,updated_at=? WHERE id=? AND status='binding'""",
+            (now, now + TRIAL_SECONDS, now + TRIAL_SECONDS, now, subscription_id))
+    else:
+        result = connection.execute("""UPDATE recurring_subscriptions SET status='active',trial_eligible=0,
+            trial_fulfilled_at=?,first_charge_due_at=?,next_charge_at=?,updated_at=? WHERE id=? AND status='binding'""",
+            (now, now, now, now, subscription_id))
     return result.rowcount == 1
+
+
+def trial_available(connection, account_id):
+    return not bool(connection.execute("SELECT 1 FROM recurring_trial_history WHERE account_id=?", (account_id,)).fetchone())
 
 
 def create_binding(connection, *, subscription_id, account_id, months, first_amount,
@@ -113,15 +137,15 @@ def create_binding(connection, *, subscription_id, account_id, months, first_amo
         raise ValueError('discount requires a promo code')
     if not isinstance(device_name, str) or not device_name.strip():
         raise ValueError('device name required')
-    existing = connection.execute("SELECT * FROM recurring_subscriptions WHERE account_id=?", (account_id,)).fetchone()
+    existing = connection.execute("SELECT * FROM recurring_subscriptions WHERE account_id=? AND status != 'cancelled'", (account_id,)).fetchone()
     if existing:
         return existing, False
     connection.execute("""INSERT INTO recurring_subscriptions
-        (id,account_id,status,months,first_amount,regular_amount,promo_code,partner_id,device_name,commission_percent,
+        (id,account_id,status,months,first_amount,regular_amount,promo_code,partner_id,device_name,commission_percent,trial_eligible,
          consent_at,created_at,updated_at)
-        VALUES (?,?,'binding',?,?,?,?,?,?,?,?,?,?)""",
+        VALUES (?,?,'binding',?,?,?,?,?,?,?,?,?,?,?)""",
         (subscription_id, account_id, months, first_amount, regular_amount, promo_code or None,
-         partner_id, device_name, commission_percent, now, now, now))
+         partner_id, device_name, commission_percent, int(trial_available(connection, account_id)), now, now, now))
     return connection.execute("SELECT * FROM recurring_subscriptions WHERE id=?", (subscription_id,)).fetchone(), True
 
 
@@ -136,7 +160,8 @@ def binding_request(subscription, terminal_id):
         'display_amount_rub': f"{subscription['regular_amount']:.2f}",
         'display_interval': INTERVALS[months],
         'merchant_subscription_ref': subscription['id'],
-        'description': 'TopVPN: 7 дней бесплатно, далее оплата выбранного тарифа',
+        'description': ('TopVPN: 7 дней бесплатно, далее оплата выбранного тарифа'
+                        if subscription['trial_eligible'] else 'TopVPN: оплата выбранного тарифа'),
     }, f"topvpn-bind-{subscription['id']}"
 
 
@@ -202,12 +227,12 @@ def save_binding_response(connection, subscription_id, response, now):
     if not isinstance(url, str) or urlsplit(url).scheme != 'https' or not urlsplit(url).hostname:
         raise ValueError('invalid provider URL')
     row = connection.execute("SELECT * FROM recurring_subscriptions WHERE id=?", (subscription_id,)).fetchone()
-    if not row or row['status'] != 'binding':
+    if not row or row['status'] not in ('binding', 'cancel_pending'):
         raise ValueError('subscription not awaiting binding')
     if row['provider_id'] and row['provider_id'] != provider_id:
         raise ValueError('provider identifier mismatch')
     connection.execute("""UPDATE recurring_subscriptions SET provider_id=?,provider_url=?,updated_at=?
-        WHERE id=? AND status='binding'""", (provider_id, url, now, subscription_id))
+        WHERE id=? AND status IN ('binding','cancel_pending')""", (provider_id, url, now, subscription_id))
 
 
 def reserve_due_debit(connection, subscription_id, debit_id, now):
@@ -220,7 +245,7 @@ def reserve_due_debit(connection, subscription_id, debit_id, now):
     due = subscription["next_charge_at"]
     if due is None or due > now:
         return None
-    amount = subscription["first_amount"] if subscription["status"] == "trial" else subscription["regular_amount"]
+    amount = subscription["first_amount"] if due == subscription["first_charge_due_at"] else subscription["regular_amount"]
     key = f"topvpn-{subscription_id}-{due}"
     connection.execute("""
         INSERT OR IGNORE INTO recurring_debits

@@ -50,6 +50,21 @@ class RecurringLedgerTests(unittest.TestCase):
         self.assertFalse(created)
         self.assertEqual(same['id'], 's')
 
+    def test_rebinding_after_cancellation_does_not_repeat_trial(self):
+        ledger.confirm_binding(self.db, 'sub', 'active', 'enabled', 1000)
+        self.db.execute("UPDATE recurring_subscriptions SET status='cancelled' WHERE id='sub'")
+        row, created = ledger.create_binding(self.db, subscription_id='second', account_id='account', months=1,
+            first_amount=270, regular_amount=300, promo_code='SALE', partner_id=None,
+            device_name='phone', consent=True, now=2000)
+        self.assertTrue(created)
+        self.assertEqual(row['trial_eligible'], 0)
+        ledger.confirm_binding(self.db, 'second', 'active', 'enabled', 3000)
+        row = self.db.execute("SELECT * FROM recurring_subscriptions WHERE id='second'").fetchone()
+        self.assertEqual((row['status'], row['next_charge_at']), ('active', 3000))
+        debit = ledger.reserve_due_debit(self.db, 'second', 'second-debit', 3000)
+        self.assertEqual(debit['amount'], 270)
+        self.assertEqual(self.db.execute('SELECT COUNT(*) FROM recurring_trial_history').fetchone()[0], 1)
+
     def test_binding_request_is_stable_and_shows_regular_price(self):
         sub = self.db.execute("SELECT * FROM recurring_subscriptions").fetchone()
         request, key = ledger.binding_request(sub, 'terminal')

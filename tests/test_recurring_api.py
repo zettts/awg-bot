@@ -13,6 +13,40 @@ from unittest.mock import patch
 
 
 class RecurringApiTests(unittest.TestCase):
+    def test_pending_debit_is_reconciled_after_cancellation_without_resending(self):
+        path = pathlib.Path(__file__).resolve().parents[1] / 'server' / 'topvpn-account-api'
+        namespace = runpy.run_path(str(path))
+        process = namespace['process_recurring_subscription']
+        g = process.__globals__
+        calls, settled = [], []
+        def provider(method, route, payload=None, **kwargs):
+            calls.append((method, route))
+            if '/debits?' in route:
+                return {'items':[{'id':'remote-debit', 'subscription_id':'provider-sub', 'amount_rub':'300.00', 'status':'succeeded', 'payment_id':'payment'}]}
+            if route == 'payments/payment':
+                return {'id':'payment', 'subscription_id':'provider-sub', 'status':'paid', 'amount':'300.00', 'currency':'RUB'}
+            raise AssertionError(route)
+        with tempfile.TemporaryDirectory() as directory:
+            g['DB_PATH'] = str(pathlib.Path(directory) / 'accounts.db')
+            g['initialize']()
+            g['rollypay_request'] = provider
+            g['refresh_recurring_binding'] = lambda _: None
+            g['settle_recurring_debit'] = lambda sub, debit: settled.append(debit['id']) or True
+            ledger = g['recurring_ledger']
+            with g['db']() as db:
+                db.execute("INSERT INTO accounts(id,username,token_hash,status,created_at,updated_at) VALUES('a','username','token','active',1,1)")
+                ledger.create_binding(db, subscription_id='s', account_id='a', months=1,
+                    first_amount=300, regular_amount=300, promo_code=None, partner_id=None,
+                    device_name='phone', consent=True, now=100)
+                db.execute("UPDATE recurring_subscriptions SET provider_id='provider-sub' WHERE id='s'")
+                ledger.confirm_binding(db, 's', 'active', 'enabled', 1000)
+                ledger.reserve_due_debit(db, 's', 'debit', 1000 + 7 * 86400)
+                db.execute("UPDATE recurring_debits SET provider_debit_id='remote-debit',status='pending'")
+                db.execute("UPDATE recurring_subscriptions SET status='cancelled' WHERE id='s'")
+            process('s')
+            self.assertEqual(settled, ['debit'])
+            self.assertTrue(all(method == 'GET' for method, _ in calls))
+
     def test_callback_rejects_bad_signature_and_deduplicates(self):
         path = pathlib.Path(__file__).resolve().parents[1] / 'server' / 'topvpn-account-api'
         namespace = runpy.run_path(str(path))
@@ -67,9 +101,14 @@ class RecurringApiTests(unittest.TestCase):
         def provider(method, route, payload=None, **kwargs):
             calls.append((method, route))
             if route.endswith('/debits'):
-                return {'id': 'provider-debit', 'subscription_id': 'provider-sub', 'amount_rub': '270.00', 'status': 'succeeded', 'payment_id': 'provider-payment'}
+                second = payload['amount'] == '300.00'
+                return {'id': 'provider-debit-2' if second else 'provider-debit', 'subscription_id': 'provider-sub',
+                        'amount_rub': payload['amount'], 'status': 'succeeded',
+                        'payment_id': 'provider-payment-2' if second else 'provider-payment'}
             if route == 'payments/provider-payment':
                 return {'id': 'provider-payment', 'subscription_id': 'provider-sub', 'status': 'paid', 'amount': '270.00', 'currency': 'RUB'}
+            if route == 'payments/provider-payment-2':
+                return {'id': 'provider-payment-2', 'subscription_id': 'provider-sub', 'status': 'paid', 'amount': '300.00', 'currency': 'RUB'}
             raise AssertionError(route)
         with tempfile.TemporaryDirectory() as directory:
             g['DB_PATH'] = str(pathlib.Path(directory) / 'accounts.db')
@@ -101,6 +140,13 @@ class RecurringApiTests(unittest.TestCase):
                 self.assertEqual(db.execute("SELECT subscription_expires_at FROM accounts WHERE id='a'").fetchone()[0], expiry)
                 self.assertEqual(db.execute('SELECT COUNT(*) FROM recurring_debits').fetchone()[0], 1)
             self.assertEqual(calls.count(('POST', 'subscriptions/provider-sub/debits')), 1)
+            with g['db']() as db:
+                db.execute("UPDATE recurring_subscriptions SET next_charge_at=? WHERE id='s'", (int(time.time()) - 1,))
+            process('s')
+            with g['db']() as db:
+                amounts = [row[0] for row in db.execute('SELECT amount FROM payments ORDER BY created_at,rowid')]
+                self.assertEqual(amounts, [270, 300])
+            self.assertEqual(calls.count(('POST', 'subscriptions/provider-sub/debits')), 2)
 
     def test_trial_provision_is_retryable_and_not_extended_twice(self):
         path = pathlib.Path(__file__).resolve().parents[1] / 'server' / 'topvpn-account-api'
@@ -178,7 +224,7 @@ class RecurringApiTests(unittest.TestCase):
                 return result
             try:
                 status, body = post('/v1/recurring', {'months': 1, 'deviceName': 'phone', 'consent': True,
-                                                       'expectedFirstAmount': 300, 'expectedRegularAmount': 300})
+                                                       'expectedFirstAmount': 300, 'expectedRegularAmount': 300, 'expectedTrialAvailable': True})
                 self.assertEqual(status, 200)
                 self.assertEqual(body['subscription']['firstAmount'], 300)
                 self.assertEqual(body['subscription']['payUrl'], 'https://pay.example/bind')

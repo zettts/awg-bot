@@ -910,7 +910,7 @@ def refresh_recurring_binding(subscription_id):
 def settle_recurring_debit(subscription, debit):
     """Fulfil a verified payment exactly once using the existing payment path."""
     now = int(time.time())
-    first = debit["due_at"] == int(subscription["trial_started_at"] or 0) + recurring_ledger.TRIAL_SECONDS
+    first = debit["due_at"] == subscription["first_charge_due_at"]
     with db() as connection:
         connection.execute("""INSERT OR IGNORE INTO payments
             (id,account_id,provider_id,order_id,months,platform,amount,status,test,created_at,updated_at,
@@ -950,6 +950,11 @@ def process_recurring_subscription(subscription_id):
         if paid:
             settle_recurring_debit(row, paid)
             return
+        if row["status"] == "cancel_pending" and not row["provider_id"]:
+            result = recurring_ledger.send_binding(row, ROLLYPAY_TERMINAL_ID, rollypay_request)
+            with db() as connection:
+                recurring_ledger.save_binding_response(connection, row["id"], result, int(time.time()))
+                row = connection.execute("SELECT * FROM recurring_subscriptions WHERE id=?", (row["id"],)).fetchone()
         if row["status"] == "cancel_pending" and row["provider_id"]:
             recurring_ledger.send_cancellation(row, rollypay_request)
             remote = rollypay_request("GET", "subscriptions/" + row["provider_id"])
@@ -977,7 +982,13 @@ def process_recurring_subscription(subscription_id):
             if not result:
                 return
         else:
-            result = recurring_ledger.send_debit(row, debit, rollypay_request)
+            try:
+                result = recurring_ledger.send_debit(row, debit, rollypay_request)
+            except urllib.error.HTTPError as error:
+                if 400 <= error.code < 500:
+                    with db() as connection:
+                        connection.execute("UPDATE recurring_debits SET status='review',updated_at=? WHERE id=?", (int(time.time()), debit["id"]))
+                raise
         with db() as connection:
             payment_id = recurring_ledger.record_provider_debit(connection, debit["id"], row, result, int(time.time()))
         if not payment_id:
@@ -1556,6 +1567,7 @@ class Handler(BaseHTTPRequestHandler):
             with db() as connection:
                 quote = referral_quote(connection, months, account["id"] if account else None,
                     payload.get("promoCode") or payload.get("referralCode") or "", explicit=bool(payload.get("promoCode")))
+                quote["trialAvailable"] = recurring_ledger.trial_available(connection, account["id"]) if account else True
             partner = quote.pop("partner")
             if partner and quote["firstPayment"]:
                 quote["discountByMonths"] = partner_discounts(partner)
@@ -1623,8 +1635,10 @@ class Handler(BaseHTTPRequestHandler):
                                            explicit=bool(payload.get("promoCode")))
                     if (type(payload.get("expectedFirstAmount")) is not int or
                         type(payload.get("expectedRegularAmount")) is not int or
+                        type(payload.get("expectedTrialAvailable")) is not bool or
                         payload["expectedFirstAmount"] != quote["amount"] or
-                        payload["expectedRegularAmount"] != quote["baseAmount"]):
+                        payload["expectedRegularAmount"] != quote["baseAmount"] or
+                        payload["expectedTrialAvailable"] != recurring_ledger.trial_available(connection, account["id"])):
                         self._json(409, {"error": "price_changed", "message": "Цена изменилась. Проверьте условия и подтвердите снова."}); return
                     partner = quote["partner"]
                     subscription, created = recurring_ledger.create_binding(
@@ -1652,10 +1666,15 @@ class Handler(BaseHTTPRequestHandler):
 
     @staticmethod
     def _recurring_public(subscription):
+        with db() as connection:
+            debit = connection.execute("SELECT status FROM recurring_debits WHERE subscription_id=? ORDER BY due_at DESC LIMIT 1", (subscription["id"],)).fetchone()
         return {"id": subscription["id"], "status": subscription["status"],
                 "months": subscription["months"], "firstAmount": subscription["first_amount"],
                 "regularAmount": subscription["regular_amount"], "promoCode": subscription["promo_code"],
                 "trialStartedAt": subscription["trial_started_at"], "nextChargeAt": subscription["next_charge_at"],
+                "trialEligible": bool(subscription["trial_eligible"]),
+                "firstCharge": bool(subscription["first_charge_due_at"] is not None and subscription["next_charge_at"] == subscription["first_charge_due_at"]),
+                "trialReady": bool(subscription["trial_fulfilled_at"]), "billingStatus": debit["status"] if debit else None,
                 "payUrl": subscription["provider_url"] if subscription["status"] == "binding" else None}
 
     def _recurring_status(self):
@@ -1663,7 +1682,7 @@ class Handler(BaseHTTPRequestHandler):
         if account is None:
             return
         with db() as connection:
-            subscription = connection.execute("SELECT * FROM recurring_subscriptions WHERE account_id=?", (account["id"],)).fetchone()
+            subscription = connection.execute("SELECT * FROM recurring_subscriptions WHERE account_id=? ORDER BY (status != 'cancelled') DESC,created_at DESC,rowid DESC LIMIT 1", (account["id"],)).fetchone()
         if subscription and subscription["status"] in ("binding", "trial", "cancel_pending", "cancelled"):
             try:
                 refresh_recurring_binding(subscription["id"])
@@ -1681,7 +1700,7 @@ class Handler(BaseHTTPRequestHandler):
         lock = CHECKOUT_LOCKS[hash(account["id"]) % len(CHECKOUT_LOCKS)]
         with lock:
             with db() as connection:
-                row = connection.execute("SELECT * FROM recurring_subscriptions WHERE account_id=?", (account["id"],)).fetchone()
+                row = connection.execute("SELECT * FROM recurring_subscriptions WHERE account_id=? ORDER BY (status != 'cancelled') DESC,created_at DESC,rowid DESC LIMIT 1", (account["id"],)).fetchone()
                 if not row:
                     self._json(404, {"error": "subscription_not_found"}); return
                 recurring_ledger.request_cancellation(connection, row["id"], int(time.time()))
