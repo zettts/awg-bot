@@ -965,15 +965,20 @@ def google_play_expiry_timestamp(value):
     except (ValueError, OverflowError):
         return 0
 
-def rollypay_request(method, path, payload=None):
+def rollypay_request(method, path, payload=None, *, idempotency_key=None):
     if not ROLLYPAY_API_KEY or not ROLLYPAY_TERMINAL_ID:
         raise RuntimeError("RollyPay is not configured")
+    headers = {"X-API-Key": ROLLYPAY_API_KEY, "X-Nonce": str(uuid.uuid4()),
+               "Content-Type": "application/json", "Accept": "application/json"}
+    if idempotency_key is not None:
+        if not isinstance(idempotency_key, str) or not idempotency_key or len(idempotency_key.encode("utf-8")) > 128:
+            raise ValueError("Invalid RollyPay idempotency key")
+        headers["Idempotency-Key"] = idempotency_key
     request = urllib.request.Request(
         f"{ROLLYPAY_API_URL.rstrip('/')}/{path.lstrip('/')}",
         data=json.dumps(payload).encode() if payload is not None else None,
         method=method,
-        headers={"X-API-Key": ROLLYPAY_API_KEY, "X-Nonce": str(uuid.uuid4()),
-                 "Content-Type": "application/json", "Accept": "application/json"})
+        headers=headers)
     with urllib.request.urlopen(request, timeout=20) as response:
         result = json.loads(response.read())
     if not isinstance(result, dict):
