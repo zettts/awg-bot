@@ -38,7 +38,7 @@ dns:
   - 127.0.0.0/8
   - ::1/128
   allowed_clients:
-  - 10.16.0.18/32
+  - 10.16.0.3/32
   blocked_hosts:
   - version.bind
   - id.server
