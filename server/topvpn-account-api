@@ -2,7 +2,7 @@
 """Account and sandbox payment API for the TopVPN public site."""
 from __future__ import annotations
 
-import base64, calendar, hashlib, hmac, json, os, re, secrets, smtplib, sqlite3, ssl, subprocess, tempfile, threading, time, unicodedata, urllib.error, urllib.request, uuid
+import base64, calendar, hashlib, hmac, json, os, re, secrets, smtplib, sqlite3, ssl, subprocess, sys, tempfile, threading, time, unicodedata, urllib.error, urllib.request, uuid
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from email.message import EmailMessage
@@ -10,6 +10,9 @@ from email.utils import formataddr
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, quote, unquote, urlencode, urlsplit
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import recurring_ledger
 
 BIND_ADDR = os.environ.get("TOPVPN_ACCOUNT_BIND", "10.10.0.1")
 PORT = int(os.environ.get("TOPVPN_ACCOUNT_PORT", "8090"))
@@ -22,7 +25,11 @@ ALLOWED_ORIGINS = {
 ROLLYPAY_API_URL = os.environ.get("ROLLYPAY_API_URL", "https://api.rollypay.io/api/v1")
 ROLLYPAY_API_KEY = os.environ.get("ROLLYPAY_API_KEY", "")
 ROLLYPAY_TERMINAL_ID = os.environ.get("ROLLYPAY_TERMINAL_ID", "")
+ROLLYPAY_WEBHOOK_SECRET = os.environ.get("ROLLYPAY_WEBHOOK_SECRET", "")
 ROLLYPAY_TEST_MODE = os.environ.get("ROLLYPAY_TEST_MODE", "true").lower() in ("1", "true", "yes")
+# RollyPay does not provide sandbox for recurring operations. Remains disabled
+# until the complete integration and its cancellation path have been verified.
+RECURRING_ENABLED = False  # Do not enable until the complete billing cycle is verified.
 PUBLIC_ACCOUNT_URL = os.environ.get("TOPVPN_PUBLIC_ACCOUNT_URL", "https://topvpn.site/account/")
 PUBLIC_SITE_URL = os.environ.get("TOPVPN_PUBLIC_SITE_URL", "https://topvpn.site").rstrip("/")
 SMTP_HOST = os.environ.get("TOPVPN_EMAIL_SMTP_HOST", "")
@@ -178,6 +185,7 @@ def initialize():
         );
         """)
         initialize_referrals(connection)
+        recurring_ledger.initialize(connection)
 
 
 def initialize_referrals(connection):
@@ -839,6 +847,193 @@ def verify_renewal(devices, expiry):
             raise RuntimeError("3x-ui client is disabled or has the wrong expiry")
 
 
+def provision_recurring_trial(subscription_id):
+    """Retryable provisioning after confirmed binding; never extends twice."""
+    with DEVICES_LOCK:
+        with db() as connection:
+            subscription = connection.execute("SELECT * FROM recurring_subscriptions WHERE id=?", (subscription_id,)).fetchone()
+            if not subscription or subscription["status"] not in ("trial", "cancel_pending", "cancelled") or not subscription["trial_started_at"]:
+                return False
+            if subscription["trial_fulfilled_at"]:
+                return True
+            account = connection.execute("SELECT * FROM accounts WHERE id=? AND status='active'", (subscription["account_id"],)).fetchone()
+            if not account:
+                return False
+            devices = connection.execute("SELECT * FROM devices WHERE account_id=? ORDER BY created_at,rowid", (account["id"],)).fetchall()
+            expiry = max(int(account["subscription_expires_at"] or 0), subscription["trial_started_at"] + recurring_ledger.TRIAL_SECONDS)
+        now = int(time.time())
+        if not devices:
+            name = subscription["device_name"]
+            email = first_device_email(account)
+            if xui_get_client(email):
+                update_xui_client(email, expiryTime=expiry * 1000, enable=True,
+                                  comment=f"TopVPN · {name} · {account['id']}")
+            else:
+                xui_request("POST", "/panel/api/clients/add", {
+                    "client": new_xui_client(email, account["id"], expiry * 1000, name),
+                    "inboundIds": [XUI_INBOUND_ID],
+                })
+            with db() as connection:
+                connection.execute("INSERT INTO devices(id,account_id,xui_email,display_name,created_at,updated_at) VALUES(?,?,?,?,?,?)",
+                                   (str(uuid.uuid4()), account["id"], email, name, now, now))
+                devices = connection.execute("SELECT * FROM devices WHERE account_id=?", (account["id"],)).fetchall()
+        else:
+            for device in devices:
+                if not update_xui_client(device["xui_email"], expiryTime=expiry * 1000, enable=True):
+                    xui_request("POST", "/panel/api/clients/add", {
+                        "client": new_xui_client(device["xui_email"], account["id"], expiry * 1000, device["display_name"]),
+                        "inboundIds": [XUI_INBOUND_ID],
+                    })
+        verify_renewal(devices, expiry)
+        with db() as connection:
+            connection.execute("UPDATE accounts SET subscription_expires_at=MAX(subscription_expires_at,?),updated_at=? WHERE id=?", (expiry, now, account["id"]))
+            connection.execute("UPDATE recurring_subscriptions SET trial_fulfilled_at=?,updated_at=? WHERE id=? AND trial_fulfilled_at IS NULL", (now, now, subscription_id))
+        return True
+
+
+def refresh_recurring_binding(subscription_id):
+    with db() as connection:
+        row = connection.execute("SELECT * FROM recurring_subscriptions WHERE id=?", (subscription_id,)).fetchone()
+    if not row:
+        return
+    lock = CHECKOUT_LOCKS[hash(row["account_id"]) % len(CHECKOUT_LOCKS)]
+    with lock:
+        with db() as connection:
+            row = connection.execute("SELECT * FROM recurring_subscriptions WHERE id=?", (subscription_id,)).fetchone()
+        if row["status"] == "binding" and row["provider_id"]:
+            remote = rollypay_request("GET", "subscriptions/" + row["provider_id"])
+            with db() as connection:
+                recurring_ledger.confirm_binding(connection, row["id"], remote.get("state"), remote.get("billing_status"), int(time.time()))
+        provision_recurring_trial(subscription_id)
+
+
+def settle_recurring_debit(subscription, debit):
+    """Fulfil a verified payment exactly once using the existing payment path."""
+    now = int(time.time())
+    first = debit["due_at"] == int(subscription["trial_started_at"] or 0) + recurring_ledger.TRIAL_SECONDS
+    with db() as connection:
+        connection.execute("""INSERT OR IGNORE INTO payments
+            (id,account_id,provider_id,order_id,months,platform,amount,status,test,created_at,updated_at,
+             device_name,base_amount,promo_code,referral_partner_id,commission_percent,commission_months)
+            VALUES(?,?,?,?,?,'universal',?,'paid',0,?,?,?,?,?,?,?,0)""",
+            (debit["id"], subscription["account_id"], debit["provider_payment_id"],
+             'recurring_' + debit["id"], subscription["months"], debit["amount"], now, now,
+             subscription["device_name"], subscription["regular_amount"],
+             subscription["promo_code"] if first else None,
+             subscription["partner_id"] if first else None,
+             subscription["commission_percent"] if first else 0))
+        existing = connection.execute("SELECT * FROM payments WHERE id=?", (debit["id"],)).fetchone()
+        if not existing or existing["provider_id"] != debit["provider_payment_id"] or existing["amount"] != debit["amount"]:
+            raise ValueError("recurring payment conflict")
+    if not fulfill_payment(debit["id"]):
+        return False
+    with db() as connection:
+        expiry = int(connection.execute("SELECT subscription_expires_at FROM accounts WHERE id=?", (subscription["account_id"],)).fetchone()[0])
+        recurring_ledger.complete_fulfillment(connection, debit["id"], expiry, int(time.time()))
+    return True
+
+
+def process_recurring_subscription(subscription_id):
+    """Process one subscription; caller must never enable this before rollout."""
+    with db() as connection:
+        row = connection.execute("SELECT * FROM recurring_subscriptions WHERE id=?", (subscription_id,)).fetchone()
+    if not row:
+        return
+    if row["status"] in ("binding", "trial", "cancel_pending", "cancelled"):
+        refresh_recurring_binding(subscription_id)
+    lock = CHECKOUT_LOCKS[hash(row["account_id"]) % len(CHECKOUT_LOCKS)]
+    with lock:
+        with db() as connection:
+            row = connection.execute("SELECT * FROM recurring_subscriptions WHERE id=?", (subscription_id,)).fetchone()
+            # Finish a previously verified payment even after cancellation.
+            paid = connection.execute("SELECT * FROM recurring_debits WHERE subscription_id=? AND status='paid' AND fulfilled_at IS NULL ORDER BY due_at LIMIT 1", (subscription_id,)).fetchone()
+        if paid:
+            settle_recurring_debit(row, paid)
+            return
+        if row["status"] == "cancel_pending" and row["provider_id"]:
+            recurring_ledger.send_cancellation(row, rollypay_request)
+            remote = rollypay_request("GET", "subscriptions/" + row["provider_id"])
+            if remote.get("state") == "stop" and remote.get("billing_status") == "stopped":
+                with db() as connection:
+                    connection.execute("UPDATE recurring_subscriptions SET status='cancelled',updated_at=? WHERE id=? AND status='cancel_pending'", (int(time.time()), subscription_id))
+                    row = connection.execute("SELECT * FROM recurring_subscriptions WHERE id=?", (subscription_id,)).fetchone()
+        with db() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            debit = connection.execute("""SELECT * FROM recurring_debits WHERE subscription_id=?
+                AND status IN ('reserved','pending') ORDER BY due_at LIMIT 1""", (subscription_id,)).fetchone()
+            if not debit and row["status"] in ("trial", "active") and row["trial_fulfilled_at"]:
+                debit = recurring_ledger.reserve_due_debit(connection, subscription_id, str(uuid.uuid4()), int(time.time()))
+            if debit and not debit["provider_debit_id"] and row["status"] not in ("trial", "active"):
+                # The network response may have been lost before cancellation.
+                # Never submit again after cancellation; flag it for review.
+                connection.execute("UPDATE recurring_debits SET status='review',updated_at=? WHERE id=?", (int(time.time()), debit["id"]))
+                return
+        if not debit or debit["status"] in ("failed", "review"):
+            return
+        if debit["provider_debit_id"]:
+            remote = rollypay_request("GET", "subscriptions/" + row["provider_id"] + "/debits?limit=100")
+            items = remote.get("items") or []
+            result = next((item for item in items if item.get("id") == debit["provider_debit_id"]), None)
+            if not result:
+                return
+        else:
+            result = recurring_ledger.send_debit(row, debit, rollypay_request)
+        with db() as connection:
+            payment_id = recurring_ledger.record_provider_debit(connection, debit["id"], row, result, int(time.time()))
+        if not payment_id:
+            return
+        payment = rollypay_request("GET", "payments/" + payment_id)
+        with db() as connection:
+            recurring_ledger.record_provider_payment(connection, debit["id"], payment, row["provider_id"], int(time.time()))
+            debit = connection.execute("SELECT * FROM recurring_debits WHERE id=?", (debit["id"],)).fetchone()
+        if debit["status"] == "paid":
+            settle_recurring_debit(row, debit)
+
+
+def process_rollypay_event(digest):
+    with db() as connection:
+        event = connection.execute("SELECT * FROM recurring_callback_events WHERE digest=? AND processed_at IS NULL", (digest,)).fetchone()
+    if not event:
+        return
+    payment = rollypay_request("GET", "payments/" + event["payment_id"])
+    if (payment.get("payment_id") or payment.get("id")) != event["payment_id"]:
+        raise ValueError("provider payment id mismatch")
+    status = str(payment.get("status", "")).lower()
+    provider_subscription = payment.get("subscription_id")
+    with db() as connection:
+        subscription = connection.execute("SELECT * FROM recurring_subscriptions WHERE provider_id=?", (provider_subscription,)).fetchone() if provider_subscription else None
+        existing = connection.execute("SELECT * FROM payments WHERE provider_id=?", (event["payment_id"],)).fetchone()
+    if subscription:
+        lock = CHECKOUT_LOCKS[hash(subscription["account_id"]) % len(CHECKOUT_LOCKS)]
+        with lock:
+            with db() as connection:
+                rows = connection.execute("""SELECT * FROM recurring_debits WHERE subscription_id=?
+                    AND (provider_payment_id=? OR (provider_payment_id IS NULL AND status IN ('reserved','pending','review')))""",
+                    (subscription["id"], event["payment_id"])).fetchall()
+                if len(rows) != 1:
+                    raise ValueError("cannot identify recurring debit")
+                debit = rows[0]
+                if status == "paid":
+                    recurring_ledger.record_provider_payment(connection, debit["id"], payment, subscription["provider_id"], int(time.time()))
+                    debit = connection.execute("SELECT * FROM recurring_debits WHERE id=?", (debit["id"],)).fetchone()
+                elif status in ("refunded", "chargeback", "reversed"):
+                    connection.execute("UPDATE payments SET status=?,updated_at=? WHERE id=?", (status, int(time.time()), debit["id"]))
+                    reverse_referral_commission(connection, debit["id"], int(time.time()))
+            if status == "paid" and not settle_recurring_debit(subscription, debit):
+                raise RuntimeError("recurring entitlement not yet provisioned")
+    elif existing:
+        with db() as connection:
+            connection.execute("UPDATE payments SET status=?,updated_at=? WHERE id=?", (status, int(time.time()), existing["id"]))
+            if status in ("refunded", "chargeback", "reversed"):
+                reverse_referral_commission(connection, existing["id"], int(time.time()))
+        if status == "paid" and not fulfill_payment(existing["id"]):
+            raise RuntimeError("entitlement not yet provisioned")
+    else:
+        raise ValueError("unknown provider payment")
+    with db() as connection:
+        connection.execute("UPDATE recurring_callback_events SET processed_at=?,last_error=NULL WHERE digest=?", (int(time.time()), digest))
+
+
 def fulfill_payment(payment_id):
     with FINALIZE_LOCK, DEVICES_LOCK:
         with db() as connection:
@@ -1037,7 +1232,7 @@ class Handler(BaseHTTPRequestHandler):
     def _account(self):
         if self._bot_authorized():
             path = urlsplit(self.path).path
-            if path not in ("/v1/account", "/v1/devices", "/v1/payments", "/v1/payments/quote", "/v1/internal/telegram/register-link", "/v1/internal/telegram/promo") and not path.startswith(("/v1/devices/", "/v1/payments/")):
+            if path not in ("/v1/account", "/v1/devices", "/v1/payments", "/v1/payments/quote", "/v1/recurring", "/v1/recurring/cancel", "/v1/internal/telegram/register-link", "/v1/internal/telegram/promo") and not path.startswith(("/v1/devices/", "/v1/payments/")):
                 return None
             try:
                 telegram_id = int(self.headers.get("X-TopVPN-Telegram-Id", "0"))
@@ -1140,6 +1335,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(HTTPStatus.UNAUTHORIZED, {"error": "invalid_token"}); return
             reconcile_account(account["id"])
             self._json(HTTPStatus.OK, {"account": account_payload(account)}); return
+        if path == "/v1/recurring":
+            self._recurring_status(); return
         if path == "/v1/partner":
             self._partner_get(); return
         if path == "/v1/admin/partners":
@@ -1185,6 +1382,12 @@ class Handler(BaseHTTPRequestHandler):
             self._partner_admin_payout(path[len("/v1/admin/partners/"):-len("/payouts")].strip("/"))
         elif path == "/v1/payments":
             self._create_payment()
+        elif path == "/v1/recurring":
+            self._recurring_create()
+        elif path == "/v1/recurring/cancel":
+            self._recurring_cancel()
+        elif path == "/v1/rollypay/callback":
+            self._rollypay_callback()
         elif path == "/v1/devices":
             with DEVICES_LOCK: self._device_create()
         elif path == "/v1/account/telegram/link-code": self._telegram_code()
@@ -1359,6 +1562,136 @@ class Handler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.OK, {"quote":quote})
         except ReferralError as error:
             self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error":"invalid_promo_code", "message":str(error)})
+
+    def _recurring_ready_account(self):
+        if not RECURRING_ENABLED or not ROLLYPAY_WEBHOOK_SECRET:
+            self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "recurring_not_ready"})
+            return None
+        account = self._account()
+        if account is None:
+            self._json(HTTPStatus.UNAUTHORIZED, {"error": "invalid_token"})
+        return account
+
+    def _rollypay_callback(self):
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self._json(400, {"error": "invalid_length"}); return
+        if length <= 0 or length > 16384:
+            self._json(400, {"error": "invalid_length"}); return
+        raw = self.rfile.read(length)
+        if not RECURRING_ENABLED or not ROLLYPAY_WEBHOOK_SECRET:
+            self._json(503, {"error": "callback_not_ready"}); return
+        if not recurring_ledger.verify_callback(raw, self.headers.get("X-Timestamp", ""),
+                                                self.headers.get("X-Signature", ""), ROLLYPAY_WEBHOOK_SECRET):
+            self._json(403, {"error": "invalid_signature"}); return
+        try:
+            event = json.loads(raw)
+        except (ValueError, UnicodeDecodeError):
+            self._json(400, {"error": "invalid_json"}); return
+        if not isinstance(event, dict):
+            self._json(400, {"error": "invalid_event"}); return
+        payment_id, kind = event.get("payment_id"), event.get("event_type")
+        if not isinstance(payment_id, str) or not payment_id or not isinstance(kind, str) or len(payment_id) > 256 or len(kind) > 128:
+            self._json(400, {"error": "invalid_event"}); return
+        if event.get("test") is True:
+            self._json(200, {"ok": True}); return
+        with db() as connection:
+            connection.execute("INSERT OR IGNORE INTO recurring_callback_events(digest,payment_id,event_type,created_at) VALUES(?,?,?,?)",
+                               (hashlib.sha256(raw).hexdigest(), payment_id, kind, int(time.time())))
+        self._json(200, {"ok": True})
+
+    def _recurring_create(self):
+        payload = self._read_json()
+        account = self._recurring_ready_account()
+        if account is None:
+            return
+        if payload is None:
+            self._json(400, {"error": "invalid_json"}); return
+        months = payload.get("months")
+        name = normalize_device_name(payload.get("deviceName"))
+        if type(months) is not int or months not in TARIFFS or device_name_error(name) or payload.get("consent") is not True:
+            self._json(422, {"error": "invalid_purchase"}); return
+        lock = CHECKOUT_LOCKS[hash(account["id"]) % len(CHECKOUT_LOCKS)]
+        with lock:
+            now = int(time.time())
+            try:
+                with db() as connection:
+                    connection.execute("BEGIN IMMEDIATE")
+                    quote = referral_quote(connection, months, account["id"],
+                                           payload.get("promoCode") or payload.get("referralCode") or "",
+                                           explicit=bool(payload.get("promoCode")))
+                    partner = quote["partner"]
+                    subscription, created = recurring_ledger.create_binding(
+                        connection, subscription_id=str(uuid.uuid4()), account_id=account["id"],
+                        months=months, first_amount=quote["amount"], regular_amount=quote["baseAmount"],
+                        promo_code=quote["promoCode"], partner_id=partner["id"] if partner else None,
+                        device_name=name, consent=True, now=now,
+                        commission_percent=partner["commission_percent"] if partner and quote["firstPayment"] else 0)
+                    if created:
+                        bind_referral(connection, account["id"], partner, now)
+                    elif (subscription["status"] != "binding" or subscription["months"] != months or
+                          subscription["first_amount"] != quote["amount"] or subscription["device_name"] != name):
+                        self._json(409, {"error": "recurring_already_exists"}); return
+                if not subscription["provider_id"]:
+                    result = recurring_ledger.send_binding(subscription, ROLLYPAY_TERMINAL_ID, rollypay_request)
+                    with db() as connection:
+                        recurring_ledger.save_binding_response(connection, subscription["id"], result, now)
+                        subscription = connection.execute("SELECT * FROM recurring_subscriptions WHERE id=?", (subscription["id"],)).fetchone()
+                self._json(200, {"subscription": self._recurring_public(subscription)})
+            except ReferralError as error:
+                self._json(422, {"error": "invalid_promo_code", "message": str(error)})
+            except (ValueError, sqlite3.IntegrityError, RuntimeError, urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
+                print(f"Recurring binding failed: {type(error).__name__}", flush=True)
+                self._json(503, {"error": "recurring_provider_unavailable"})
+
+    @staticmethod
+    def _recurring_public(subscription):
+        return {"id": subscription["id"], "status": subscription["status"],
+                "months": subscription["months"], "firstAmount": subscription["first_amount"],
+                "regularAmount": subscription["regular_amount"], "promoCode": subscription["promo_code"],
+                "trialStartedAt": subscription["trial_started_at"], "nextChargeAt": subscription["next_charge_at"],
+                "payUrl": subscription["provider_url"] if subscription["status"] == "binding" else None}
+
+    def _recurring_status(self):
+        account = self._recurring_ready_account()
+        if account is None:
+            return
+        with db() as connection:
+            subscription = connection.execute("SELECT * FROM recurring_subscriptions WHERE account_id=?", (account["id"],)).fetchone()
+        if subscription and subscription["status"] in ("binding", "trial", "cancel_pending", "cancelled"):
+            try:
+                refresh_recurring_binding(subscription["id"])
+            except Exception as error:
+                print(f"Recurring binding refresh failed: {type(error).__name__}", flush=True)
+            with db() as connection:
+                subscription = connection.execute("SELECT * FROM recurring_subscriptions WHERE id=?", (subscription["id"],)).fetchone()
+        self._json(200, {"subscription": self._recurring_public(subscription) if subscription else None})
+
+    def _recurring_cancel(self):
+        self._read_json()
+        account = self._recurring_ready_account()
+        if account is None:
+            return
+        lock = CHECKOUT_LOCKS[hash(account["id"]) % len(CHECKOUT_LOCKS)]
+        with lock:
+            with db() as connection:
+                row = connection.execute("SELECT * FROM recurring_subscriptions WHERE account_id=?", (account["id"],)).fetchone()
+                if not row:
+                    self._json(404, {"error": "subscription_not_found"}); return
+                recurring_ledger.request_cancellation(connection, row["id"], int(time.time()))
+                row = connection.execute("SELECT * FROM recurring_subscriptions WHERE id=?", (row["id"],)).fetchone()
+            if row["status"] == "cancel_pending" and row["provider_id"]:
+                try:
+                    recurring_ledger.send_cancellation(row, rollypay_request)
+                    result = rollypay_request("GET", "subscriptions/" + row["provider_id"])
+                    if result.get("state") == "stop" and result.get("billing_status") == "stopped":
+                        with db() as connection:
+                            connection.execute("UPDATE recurring_subscriptions SET status='cancelled',updated_at=? WHERE id=? AND status='cancel_pending'", (int(time.time()), row["id"]))
+                            row = connection.execute("SELECT * FROM recurring_subscriptions WHERE id=?", (row["id"],)).fetchone()
+                except (RuntimeError, urllib.error.URLError, TimeoutError, json.JSONDecodeError, ValueError):
+                    pass
+            self._json(200, {"subscription": self._recurring_public(row)})
 
     def _partner_get(self):
         account = self._account()
@@ -2406,6 +2739,33 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__ == "__main__":
     initialize()
+    def recurring_worker():
+        while True:
+            if RECURRING_ENABLED:
+                try:
+                    with db() as connection:
+                        ids = [row[0] for row in connection.execute("""SELECT s.id FROM recurring_subscriptions s
+                            WHERE s.status IN ('binding','trial','active','cancel_pending')
+                               OR EXISTS (SELECT 1 FROM recurring_debits d WHERE d.subscription_id=s.id
+                                   AND (d.status IN ('reserved','pending') OR (d.status='paid' AND d.fulfilled_at IS NULL)))""")]
+                    for subscription_id in ids:
+                        try:
+                            process_recurring_subscription(subscription_id)
+                        except Exception as error:
+                            print(f"Recurring processing failed: {type(error).__name__}", flush=True)
+                    with db() as connection:
+                        events = [row[0] for row in connection.execute("SELECT digest FROM recurring_callback_events WHERE processed_at IS NULL ORDER BY created_at LIMIT 100")]
+                    for digest in events:
+                        try:
+                            process_rollypay_event(digest)
+                        except Exception as error:
+                            with db() as connection:
+                                connection.execute("UPDATE recurring_callback_events SET last_error=? WHERE digest=?", (type(error).__name__, digest))
+                            print(f"RollyPay callback processing failed: {type(error).__name__}", flush=True)
+                except Exception as error:
+                    print(f"Recurring worker failed: {type(error).__name__}", flush=True)
+            time.sleep(60)
+    threading.Thread(target=recurring_worker, name="recurring-billing", daemon=True).start()
     def referral_worker():
         while True:
             try:

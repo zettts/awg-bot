@@ -40,9 +40,11 @@ def initialize(connection):
             regular_amount INTEGER NOT NULL CHECK(regular_amount >= first_amount),
             promo_code TEXT,
             partner_id TEXT,
+            commission_percent INTEGER NOT NULL DEFAULT 0,
             device_name TEXT NOT NULL,
             consent_at INTEGER NOT NULL,
             trial_started_at INTEGER,
+            trial_fulfilled_at INTEGER,
             next_charge_at INTEGER,
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL
@@ -56,6 +58,7 @@ def initialize(connection):
             status TEXT NOT NULL CHECK(status IN
                 ('reserved','pending','review','paid','failed')),
             provider_payment_id TEXT UNIQUE,
+            provider_debit_id TEXT UNIQUE,
             fulfilled_at INTEGER,
             created_at INTEGER NOT NULL,
             updated_at INTEGER NOT NULL,
@@ -63,10 +66,26 @@ def initialize(connection):
         );
         CREATE INDEX IF NOT EXISTS idx_recurring_due
             ON recurring_subscriptions(status,next_charge_at);
+        CREATE TABLE IF NOT EXISTS recurring_callback_events (
+            digest TEXT PRIMARY KEY,
+            payment_id TEXT NOT NULL,
+            event_type TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            processed_at INTEGER,
+            last_error TEXT
+        );
     """)
+    subscription_columns = {row[1] for row in connection.execute("PRAGMA table_info(recurring_subscriptions)")}
+    if "trial_fulfilled_at" not in subscription_columns:
+        connection.execute("ALTER TABLE recurring_subscriptions ADD COLUMN trial_fulfilled_at INTEGER")
+    if "commission_percent" not in subscription_columns:
+        connection.execute("ALTER TABLE recurring_subscriptions ADD COLUMN commission_percent INTEGER NOT NULL DEFAULT 0")
     columns = {row[1] for row in connection.execute("PRAGMA table_info(recurring_debits)")}
     if "fulfilled_at" not in columns:
         connection.execute("ALTER TABLE recurring_debits ADD COLUMN fulfilled_at INTEGER")
+    if "provider_debit_id" not in columns:
+        connection.execute("ALTER TABLE recurring_debits ADD COLUMN provider_debit_id TEXT")
+    connection.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_recurring_provider_debit ON recurring_debits(provider_debit_id)")
 
 
 def confirm_binding(connection, subscription_id, provider_state, billing_status, now):
@@ -82,7 +101,7 @@ def confirm_binding(connection, subscription_id, provider_state, billing_status,
 
 
 def create_binding(connection, *, subscription_id, account_id, months, first_amount,
-                   regular_amount, promo_code, partner_id, device_name, consent, now):
+                   regular_amount, promo_code, partner_id, device_name, consent, now, commission_percent=0):
     """Save the agreed terms before any provider request is sent."""
     if consent is not True:
         raise ValueError('explicit recurring consent required')
@@ -98,11 +117,11 @@ def create_binding(connection, *, subscription_id, account_id, months, first_amo
     if existing:
         return existing, False
     connection.execute("""INSERT INTO recurring_subscriptions
-        (id,account_id,status,months,first_amount,regular_amount,promo_code,partner_id,device_name,
+        (id,account_id,status,months,first_amount,regular_amount,promo_code,partner_id,device_name,commission_percent,
          consent_at,created_at,updated_at)
-        VALUES (?,?,'binding',?,?,?,?,?,?,?,?,?)""",
+        VALUES (?,?,'binding',?,?,?,?,?,?,?,?,?,?)""",
         (subscription_id, account_id, months, first_amount, regular_amount, promo_code or None,
-         partner_id, device_name, now, now, now))
+         partner_id, device_name, commission_percent, now, now, now))
     return connection.execute("SELECT * FROM recurring_subscriptions WHERE id=?", (subscription_id,)).fetchone(), True
 
 
@@ -142,6 +161,36 @@ def send_cancellation(subscription, request):
     if subscription['status'] != 'cancel_pending' or not subscription['provider_id']:
         raise ValueError('subscription cannot be cancelled remotely')
     return request('POST', 'subscriptions/' + subscription['provider_id'] + '/stop')
+
+
+def record_provider_debit(connection, debit_id, subscription, response, now):
+    from decimal import Decimal, InvalidOperation
+    row = connection.execute("SELECT * FROM recurring_debits WHERE id=?", (debit_id,)).fetchone()
+    if not row or row['subscription_id'] != subscription['id'] or not isinstance(response, dict):
+        raise ValueError('debit mismatch')
+    remote_id = response.get('id')
+    if not isinstance(remote_id, str) or not remote_id or response.get('subscription_id') != subscription['provider_id']:
+        raise ValueError('provider debit mismatch')
+    if row['provider_debit_id'] and row['provider_debit_id'] != remote_id:
+        raise ValueError('provider debit identifier mismatch')
+    try:
+        amount = Decimal(str(response.get('amount_rub')))
+    except InvalidOperation as exc:
+        raise ValueError('invalid debit amount') from exc
+    if amount != Decimal(row['amount']):
+        raise ValueError('debit amount mismatch')
+    remote_status = response.get('status')
+    statuses = {'requested': 'pending', 'pending': 'pending', 'succeeded': 'pending',
+                'failed': 'failed', 'review': 'review'}
+    if remote_status not in statuses:
+        raise ValueError('unknown debit status')
+    payment_id = response.get('payment_id') if remote_status == 'succeeded' else None
+    if remote_status == 'succeeded' and (not isinstance(payment_id, str) or not payment_id):
+        raise ValueError('successful debit missing payment id')
+    if row['status'] != 'paid':
+        connection.execute("""UPDATE recurring_debits SET provider_debit_id=?,status=?,updated_at=? WHERE id=?""",
+                           (remote_id, statuses[remote_status], now, debit_id))
+    return payment_id
 
 
 def save_binding_response(connection, subscription_id, response, now):

@@ -88,6 +88,19 @@ class RecurringLedgerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             ledger.send_debit(cancelled, debit, request)
 
+    def test_provider_debit_requires_matching_subscription_amount_and_payment(self):
+        self.db.execute("UPDATE recurring_subscriptions SET provider_id='provider-sub'")
+        ledger.confirm_binding(self.db, 'sub', 'active', 'enabled', 1000)
+        ledger.reserve_due_debit(self.db, 'sub', 'debit', 1000 + 7 * 86400)
+        sub = self.db.execute("SELECT * FROM recurring_subscriptions").fetchone()
+        remote = {'id': 'remote', 'subscription_id': 'provider-sub', 'amount_rub': '765.00', 'status': 'pending'}
+        self.assertIsNone(ledger.record_provider_debit(self.db, 'debit', sub, remote, 1))
+        with self.assertRaises(ValueError):
+            ledger.record_provider_debit(self.db, 'debit', sub, {**remote, 'amount_rub': '850'}, 2)
+        with self.assertRaises(ValueError):
+            ledger.record_provider_debit(self.db, 'debit', sub, {**remote, 'status': 'succeeded'}, 2)
+        self.assertEqual(ledger.record_provider_debit(self.db, 'debit', sub, {**remote, 'status': 'succeeded', 'payment_id': 'paid-id'}, 3), 'paid-id')
+
     def test_reservations_are_idempotent_and_use_first_price(self):
         ledger.confirm_binding(self.db, 'sub', 'active', 'enabled', 1000)
         due = 1000 + 7 * 86400
