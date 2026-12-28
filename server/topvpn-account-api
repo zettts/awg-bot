@@ -58,6 +58,7 @@ MAX_DEVICES = 5
 DEVICES_LOCK = threading.RLock()
 PBKDF2_ITERATIONS = 600_000
 FINALIZE_LOCK = threading.Lock()
+CHECKOUT_LOCKS = tuple(threading.Lock() for _ in range(64))
 
 @contextmanager
 def db():
@@ -233,6 +234,18 @@ def normalize_referral_code(value):
     return value if re.fullmatch(r"[A-Z0-9][A-Z0-9_-]{2,31}", value) else ""
 
 
+def has_paid_subscription(connection, account_id):
+    if not account_id:
+        return False
+    return bool(connection.execute("""
+        SELECT 1 FROM payments WHERE account_id=? AND test=0
+        AND (fulfilled_at IS NOT NULL OR lower(status) IN ('paid','refunded','chargeback','reversed'))
+        UNION ALL
+        SELECT 1 FROM google_play_purchases WHERE account_id=? AND fulfilled_at IS NOT NULL
+        LIMIT 1
+    """, (account_id, account_id)).fetchone())
+
+
 def referral_quote(connection, months, account_id=None, code="", explicit=False):
     if months not in TARIFFS:
         raise ReferralError("Выберите тариф")
@@ -248,6 +261,7 @@ def referral_quote(connection, months, account_id=None, code="", explicit=False)
         partner = connection.execute("SELECT * FROM referral_partners WHERE code=? COLLATE NOCASE AND active=1", (code,)).fetchone() if code else None
     if explicit and not partner:
         raise ReferralError("Промокод не найден или больше не действует")
+    already_paid = has_paid_subscription(connection, account_id)
     if partner and account_id:
         if partner["account_id"] == account_id:
             if explicit:
@@ -257,17 +271,15 @@ def referral_quote(connection, months, account_id=None, code="", explicit=False)
             if explicit:
                 raise ReferralError("Аккаунт уже закреплён за другим партнёром")
             partner = None
-        elif not attribution and connection.execute(
-            "SELECT 1 FROM payments WHERE account_id=? AND test=0 AND status='paid' LIMIT 1", (account_id,)
-        ).fetchone():
+        elif not attribution and already_paid:
             if explicit:
                 raise ReferralError("Этот промокод предназначен для новых покупателей")
             partner = None
-    discount = partner["discount_percent"] if partner else 0
+    discount = partner["discount_percent"] if partner and not already_paid else 0
     amount = max(1, (TARIFFS[months] * (100 - discount) + 50) // 100)
     return {"months": months, "baseAmount": TARIFFS[months], "amount": amount,
-            "discountPercent": discount, "promoCode": partner["code"] if partner else "",
-            "partner": partner}
+            "discountPercent": discount, "promoCode": partner["code"] if partner and discount else "",
+            "partner": partner, "firstPayment": not already_paid}
 
 
 def bind_referral(connection, account_id, partner, now):
@@ -285,12 +297,22 @@ def record_referral_commission(connection, payment_id, now):
                                      (payment["account_id"], payment["referral_partner_id"])).fetchone()
     if not attribution:
         return
-    if not attribution["first_payment_id"]:
-        until = add_months(now, payment["commission_months"]) if payment["commission_months"] else now
-        connection.execute("UPDATE referral_attributions SET first_payment_id=?,reward_until=? WHERE account_id=?",
-                           (payment_id, until, payment["account_id"]))
-    elif attribution["first_payment_id"] != payment_id and now >= int(attribution["reward_until"] or 0):
+    if attribution["first_payment_id"] and attribution["first_payment_id"] != payment_id:
         return
+    if not attribution["first_payment_id"]:
+        earlier = connection.execute("""
+            SELECT 1 FROM payments WHERE account_id=? AND id<>? AND test=0
+            AND (fulfilled_at IS NOT NULL OR lower(status) IN ('paid','refunded','chargeback','reversed'))
+            AND (updated_at < ? OR (updated_at = ? AND created_at < ?))
+            UNION ALL
+            SELECT 1 FROM google_play_purchases WHERE account_id=? AND fulfilled_at IS NOT NULL
+            AND fulfilled_at <= ? LIMIT 1
+        """, (payment["account_id"],payment_id,payment["updated_at"],payment["updated_at"],
+              payment["created_at"],payment["account_id"],payment["updated_at"])).fetchone()
+        if earlier:
+            return
+        connection.execute("UPDATE referral_attributions SET first_payment_id=?,reward_until=? WHERE account_id=?",
+                           (payment_id, now, payment["account_id"]))
     amount = payment["amount"] * payment["commission_percent"]  # RUB × percentage = kopecks.
     if amount:
         connection.execute("""INSERT OR IGNORE INTO referral_commissions
@@ -322,7 +344,7 @@ def partner_payload(connection, partner, details=False):
         FROM referral_commissions c JOIN payments p ON p.id=c.payment_id WHERE c.partner_id=?""", (now, now, partner["id"])).fetchone()
     result = {"id": partner["id"], "name": partner["name"], "code": partner["code"],
               "active": bool(partner["active"]), "commissionPercent": partner["commission_percent"],
-              "discountPercent": partner["discount_percent"], "commissionMonths": partner["commission_months"],
+              "discountPercent": partner["discount_percent"], "commissionMonths": 0,
               "link": PUBLIC_SITE_URL + "/?ref=" + partner["code"], "holdDays": REFERRAL_HOLD_DAYS,
               "availableKopecks": stats["available"], "pendingKopecks": stats["pending"], "earnedKopecks": stats["earned"],
               "paidKopecks": connection.execute("SELECT COALESCE(SUM(amount_kopecks),0) FROM referral_payouts WHERE partner_id=?", (partner["id"],)).fetchone()[0],
@@ -337,11 +359,10 @@ def partner_payload(connection, partner, details=False):
 
 
 def partner_terms(payload, current=None):
-    values = {}
+    values = {"commission_months": 0}
     for field, column, maximum, default in (
         ("commissionPercent", "commission_percent", 100, 0),
         ("discountPercent", "discount_percent", 90, 0),
-        ("commissionMonths", "commission_months", 120, 12),
     ):
         value = payload.get(field, current[column] if current else default)
         if type(value) is not int or not 0 <= value <= maximum:
@@ -1136,7 +1157,8 @@ class Handler(BaseHTTPRequestHandler):
             with DEVICES_LOCK: self._user_admin_device_create(path[len("/v1/admin/users/"):-len("/devices")].strip("/"))
         elif path.startswith("/v1/admin/partners/") and path.endswith("/payouts"):
             self._partner_admin_payout(path[len("/v1/admin/partners/"):-len("/payouts")].strip("/"))
-        elif path == "/v1/payments": self._create_payment()
+        elif path == "/v1/payments":
+            self._create_payment()
         elif path == "/v1/devices":
             with DEVICES_LOCK: self._device_create()
         elif path == "/v1/account/telegram/link-code": self._telegram_code()
@@ -1809,6 +1831,36 @@ class Handler(BaseHTTPRequestHandler):
             print(f"3x-ui device delete failed: {type(error).__name__}", flush=True)
             self._json(HTTPStatus.BAD_GATEWAY, {"error":"device_delete_failed"})
 
+    def _reuse_first_invoice(self, account_id, months, device_name):
+        """Keep one payable discounted invoice per account, even across clients."""
+        with db() as connection:
+            pending = connection.execute("""
+                SELECT * FROM payments WHERE account_id=? AND test=0 AND amount<base_amount
+                AND lower(status) NOT IN ('paid','refunded','chargeback','reversed','expired','canceled','cancelled','failed')
+                ORDER BY created_at DESC LIMIT 1
+            """, (account_id,)).fetchone()
+        if not pending:
+            return False
+        try:
+            result = rollypay_request("GET", "payments/" + pending["provider_id"])
+            status = str(result["status"]).lower()
+        except (KeyError, RuntimeError, urllib.error.URLError, TimeoutError, json.JSONDecodeError):
+            self._json(503, {"error":"payment_pending","message":"Не удалось проверить предыдущий счёт. Повторите позже."})
+            return True
+        with db() as connection:
+            connection.execute("UPDATE payments SET status=?,updated_at=? WHERE id=?",
+                               (status,int(time.time()),pending["id"]))
+        if status == "paid":
+            fulfill_payment(pending["id"])
+        if status in ("expired","canceled","cancelled","failed","paid","refunded","chargeback","reversed"):
+            return False
+        if pending["months"] != months or (pending["device_name"] or "") != device_name:
+            self._json(409, {"error":"payment_pending","message":"У вас уже есть счёт со скидкой. Оплатите его или дождитесь окончания срока действия."})
+            return True
+        self._json(200, {"paymentId":pending["id"],"payUrl":pending["pay_url"],
+                         "status":status,"test":False,"amount":pending["amount"]})
+        return True
+
     def _create_payment(self):
         account = self._account()
         if account is None:
@@ -1823,6 +1875,13 @@ class Handler(BaseHTTPRequestHandler):
             has_devices = bool(connection.execute("SELECT 1 FROM devices WHERE account_id=? LIMIT 1", (account["id"],)).fetchone())
         if months not in TARIFFS or (not has_devices and device_name_error(device_name)):
             self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error":"invalid_purchase"}); return
+        lock = CHECKOUT_LOCKS[hash(account["id"]) % len(CHECKOUT_LOCKS)]
+        with lock:
+            self._issue_invoice(account, months, device_name, platform, payload)
+
+    def _issue_invoice(self, account, months, device_name, platform, payload):
+        if not ROLLYPAY_TEST_MODE and self._reuse_first_invoice(account["id"], months, device_name):
+            return
         payment_id, order_id, now = str(uuid.uuid4()), f"web_{uuid.uuid4().hex}", int(time.time())
         try:
             with db() as connection:
@@ -1848,7 +1907,7 @@ class Handler(BaseHTTPRequestHandler):
         with db() as connection:
             connection.execute("INSERT INTO payments(id,account_id,provider_id,order_id,months,platform,amount,status,test,pay_url,created_at,updated_at,device_name,base_amount,promo_code,referral_partner_id,commission_percent,commission_months) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
               (payment_id,account["id"],provider_id,order_id,months,platform,amount,str(result.get("status","created")),int(ROLLYPAY_TEST_MODE),pay_url,now,now,device_name or None,
-               quote["baseAmount"],quote["promoCode"] or None,partner["id"] if partner else None,partner["commission_percent"] if partner else 0,partner["commission_months"] if partner else 0))
+               quote["baseAmount"],quote["promoCode"] or None,partner["id"] if partner else None,partner["commission_percent"] if partner and quote["firstPayment"] else 0,0))
         self._json(HTTPStatus.CREATED, {"paymentId":payment_id,"payUrl":pay_url,"status":result.get("status","created"),"test":ROLLYPAY_TEST_MODE,"amount":amount})
 
     def _google_play_purchase(self):

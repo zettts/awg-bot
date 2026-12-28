@@ -48,6 +48,18 @@ async def api(tid, method, path, data=None):
         raise APIError("Кабинет временно не отвечает. Попробуйте позже.")
 
 
+async def tariff_keyboard(tid):
+    kb = InlineKeyboardBuilder()
+    for months in (1, 3, 6, 12):
+        result = await api(tid, "POST", "/payments/quote", {"months": months})
+        quote = result["quote"]
+        discount = f" (−{quote['discountPercent']}%)" if quote["discountPercent"] else ""
+        kb.button(text=f"{months} мес. — {quote['amount']} ₽{discount}", callback_data=f"shared:buy:{months}")
+    kb.button(text="Назад", callback_data="shared:menu")
+    kb.adjust(1)
+    return kb
+
+
 def keyboard(account=None):
     kb = InlineKeyboardBuilder()
     if account:
@@ -171,10 +183,7 @@ async def actions(callback: CallbackQuery, state: FSMContext):
                 kb = InlineKeyboardBuilder(); kb.button(text="Отмена", callback_data="shared:menu")
                 await callback.message.answer("Введите название первого подключения (до 40 символов):", reply_markup=kb.as_markup())
                 return
-            kb = InlineKeyboardBuilder()
-            for months,price in ((1,300),(3,850),(6,1600),(12,3000)):
-                kb.button(text=f"{months} мес. — {price} ₽", callback_data=f"shared:buy:{months}")
-            kb.button(text="Назад", callback_data="shared:menu"); kb.adjust(1)
+            kb = await tariff_keyboard(tid)
             await callback.message.answer("Выберите срок подписки:", reply_markup=kb.as_markup())
             return
         if action == "buy":
@@ -188,7 +197,7 @@ async def actions(callback: CallbackQuery, state: FSMContext):
                 return
             result = await api(tid, "POST", "/payments", {"months":int(parts[2]), "deviceName":device_name})
             await state.clear()
-            kb = InlineKeyboardBuilder(); kb.button(text="Оплатить", url=result["payUrl"])
+            kb = InlineKeyboardBuilder(); kb.button(text=f"Оплатить {result['amount']} ₽", url=result["payUrl"])
             kb.button(text="Проверить оплату", callback_data="shared:payment:"+result["paymentId"]); kb.adjust(1)
             await callback.message.answer(("Тестовая оплата: реальные деньги не списываются.\n" if result.get("test") else "") + "После оплаты вернитесь в бот и нажмите «Проверить оплату».", reply_markup=kb.as_markup())
             return
@@ -272,11 +281,11 @@ async def first_device_name_received(message: Message, state: FSMContext):
         await message.answer("Введите название от 1 до 40 символов, без переносов строк.")
         return
     await state.update_data(first_device_name=name)
-    kb = InlineKeyboardBuilder()
-    for months, price in ((1, 300), (3, 850), (6, 1600), (12, 3000)):
-        kb.button(text=f"{months} мес. — {price} ₽", callback_data=f"shared:buy:{months}")
-    kb.button(text="Назад", callback_data="shared:menu")
-    kb.adjust(1)
+    try:
+        kb = await tariff_keyboard(message.from_user.id)
+    except APIError as error:
+        await message.answer(str(error))
+        return
     await message.answer(
         f"Подключение «{html.escape(name)}» будет создано после оплаты. Выберите срок подписки:",
         reply_markup=kb.as_markup(), parse_mode="HTML",
