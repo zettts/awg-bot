@@ -214,6 +214,9 @@ def initialize_referrals(connection):
         );
         CREATE INDEX IF NOT EXISTS idx_referral_commissions_partner ON referral_commissions(partner_id,status,available_at);
     """)
+    partner_columns = {row[1] for row in connection.execute("PRAGMA table_info(referral_partners)")}
+    if "discount_by_months" not in partner_columns:
+        connection.execute("ALTER TABLE referral_partners ADD COLUMN discount_by_months TEXT")
     columns = {row[1] for row in connection.execute("PRAGMA table_info(payments)")}
     for name, definition in (
         ("base_amount", "INTEGER"), ("promo_code", "TEXT"),
@@ -246,6 +249,12 @@ def has_paid_subscription(connection, account_id):
     """, (account_id, account_id)).fetchone())
 
 
+def partner_discounts(partner):
+    if partner["discount_by_months"]:
+        return json.loads(partner["discount_by_months"])
+    return {str(months): partner["discount_percent"] for months in TARIFFS}
+
+
 def referral_quote(connection, months, account_id=None, code="", explicit=False):
     if months not in TARIFFS:
         raise ReferralError("Выберите тариф")
@@ -275,7 +284,7 @@ def referral_quote(connection, months, account_id=None, code="", explicit=False)
             if explicit:
                 raise ReferralError("Этот промокод предназначен для новых покупателей")
             partner = None
-    discount = partner["discount_percent"] if partner and not already_paid else 0
+    discount = partner_discounts(partner)[str(months)] if partner and not already_paid else 0
     amount = max(1, (TARIFFS[months] * (100 - discount) + 50) // 100)
     return {"months": months, "baseAmount": TARIFFS[months], "amount": amount,
             "discountPercent": discount, "promoCode": partner["code"] if partner and discount else "",
@@ -345,6 +354,7 @@ def partner_payload(connection, partner, details=False):
     result = {"id": partner["id"], "name": partner["name"], "code": partner["code"],
               "active": bool(partner["active"]), "commissionPercent": partner["commission_percent"],
               "discountPercent": partner["discount_percent"], "commissionMonths": 0,
+              "discountByMonths": partner_discounts(partner),
               "link": PUBLIC_SITE_URL + "/?ref=" + partner["code"], "holdDays": REFERRAL_HOLD_DAYS,
               "availableKopecks": stats["available"], "pendingKopecks": stats["pending"], "earnedKopecks": stats["earned"],
               "paidKopecks": connection.execute("SELECT COALESCE(SUM(amount_kopecks),0) FROM referral_payouts WHERE partner_id=?", (partner["id"],)).fetchone()[0],
@@ -368,6 +378,17 @@ def partner_terms(payload, current=None):
         if type(value) is not int or not 0 <= value <= maximum:
             raise ReferralError(f"Поле {field}: целое число от 0 до {maximum}")
         values[column] = value
+    discounts = payload.get("discountByMonths")
+    if discounts is not None:
+        if (not isinstance(discounts, dict) or set(discounts) != {str(m) for m in TARIFFS}
+                or any(type(value) is not int or not 0 <= value <= 90 for value in discounts.values())):
+            raise ReferralError("Укажите скидки от 0 до 90% для всех четырёх тарифов")
+        values["discount_by_months"] = json.dumps(discounts)
+        values["discount_percent"] = discounts["1"]
+    elif "discountPercent" in payload or not current:
+        values["discount_by_months"] = None
+    else:
+        values["discount_by_months"] = current["discount_by_months"]
     active = payload.get("active", bool(current["active"]) if current else True)
     if type(active) is not bool:
         raise ReferralError("Поле active должно быть true или false")
@@ -1011,7 +1032,7 @@ class Handler(BaseHTTPRequestHandler):
     def _account(self):
         if self._bot_authorized():
             path = urlsplit(self.path).path
-            if path not in ("/v1/account", "/v1/devices", "/v1/payments", "/v1/payments/quote", "/v1/internal/telegram/register-link") and not path.startswith(("/v1/devices/", "/v1/payments/")):
+            if path not in ("/v1/account", "/v1/devices", "/v1/payments", "/v1/payments/quote", "/v1/internal/telegram/register-link", "/v1/internal/telegram/promo") and not path.startswith(("/v1/devices/", "/v1/payments/")):
                 return None
             try:
                 telegram_id = int(self.headers.get("X-TopVPN-Telegram-Id", "0"))
@@ -1165,6 +1186,7 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/v1/account/telegram/unlink": self._telegram_unlink()
         elif path == "/v1/internal/telegram/link": self._telegram_bind()
         elif path == "/v1/internal/telegram/create": self._telegram_create_guest()
+        elif path == "/v1/internal/telegram/promo": self._telegram_promo()
         elif path == "/v1/internal/telegram/register-link": self._telegram_register_link()
         elif path == "/v1/telegram/register": self._telegram_register()
         elif path == "/v1/account/email/verification": self._request_email_verification()
@@ -1196,6 +1218,24 @@ class Handler(BaseHTTPRequestHandler):
             connection.execute("INSERT INTO accounts(id,username,token_hash,status,created_at,updated_at) VALUES(?,?,?,?,?,?)", (account_id,username,token_digest(secrets.token_urlsafe(32)),"active",now,now))
             connection.execute("INSERT INTO telegram_links VALUES(?,?,?)", (tid,account_id,now))
         self._json(201, {"created":True})
+
+    def _telegram_promo(self):
+        if not self._bot_authorized():
+            self._json(401, {"error":"invalid_bot_token"}); return
+        account = self._account()
+        payload = self._read_json() or {}
+        if not account:
+            self._json(401, {"error":"invalid_token"}); return
+        try:
+            with db() as connection:
+                connection.execute("BEGIN IMMEDIATE")
+                quote = referral_quote(connection, 1, account["id"], payload.get("promoCode"), True)
+                if not quote["firstPayment"]:
+                    raise ReferralError("Промокод действует только на первую оплату")
+                bind_referral(connection, account["id"], quote["partner"], int(time.time()))
+        except ReferralError as error:
+            self._json(422, {"error":"invalid_promo_code","message":str(error)}); return
+        self._json(200, {"code":quote["partner"]["code"]})
 
     def _telegram_register_link(self):
         self._read_json()
@@ -1308,7 +1348,9 @@ class Handler(BaseHTTPRequestHandler):
             with db() as connection:
                 quote = referral_quote(connection, months, account["id"] if account else None,
                     payload.get("promoCode") or payload.get("referralCode") or "", explicit=bool(payload.get("promoCode")))
-            quote.pop("partner")
+            partner = quote.pop("partner")
+            if partner and quote["firstPayment"]:
+                quote["discountByMonths"] = partner_discounts(partner)
             self._json(HTTPStatus.OK, {"quote":quote})
         except ReferralError as error:
             self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error":"invalid_promo_code", "message":str(error)})
@@ -1373,8 +1415,8 @@ class Handler(BaseHTTPRequestHandler):
                     account_id, temporary_password = str(uuid.uuid4()), candidate_password
                     connection.execute("INSERT INTO accounts(id,username,token_hash,status,created_at,updated_at,password_salt,password_hash) VALUES(?,?,?,?,?,?,?,?)",
                         (account_id,username,token_digest(secrets.token_urlsafe(32)),"active",now,now,salt,candidate_hash))
-                connection.execute("""INSERT INTO referral_partners(id,account_id,name,code,commission_percent,discount_percent,commission_months,active,created_at,updated_at)
-                    VALUES(?,?,?,?,?,?,?,?,?,?)""", (partner_id,account_id,terms["name"],code,terms["commission_percent"],terms["discount_percent"],terms["commission_months"],terms["active"],now,now))
+                connection.execute("""INSERT INTO referral_partners(id,account_id,name,code,commission_percent,discount_percent,commission_months,active,created_at,updated_at,discount_by_months)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?)""", (partner_id,account_id,terms["name"],code,terms["commission_percent"],terms["discount_percent"],terms["commission_months"],terms["active"],now,now,terms["discount_by_months"]))
                 result = partner_payload(connection, connection.execute("SELECT * FROM referral_partners WHERE id=?", (partner_id,)).fetchone())
                 result["accountUsername"] = username
             self._json(HTTPStatus.CREATED, {"partner":result,"temporaryPassword":temporary_password})
@@ -1408,8 +1450,8 @@ class Handler(BaseHTTPRequestHandler):
                     self._json(HTTPStatus.CONFLICT, {"error":"username_taken", "message":"Имя аккаунта уже занято"}); return
                 now = int(time.time())
                 connection.execute("UPDATE accounts SET username=?,updated_at=? WHERE id=?", (username,now,account_id))
-                connection.execute("UPDATE referral_partners SET name=?,code=?,commission_percent=?,discount_percent=?,commission_months=?,active=?,updated_at=? WHERE id=?",
-                    (terms["name"],code,terms["commission_percent"],terms["discount_percent"],terms["commission_months"],terms["active"],now,partner_id))
+                connection.execute("UPDATE referral_partners SET name=?,code=?,commission_percent=?,discount_percent=?,commission_months=?,active=?,updated_at=?,discount_by_months=? WHERE id=?",
+                    (terms["name"],code,terms["commission_percent"],terms["discount_percent"],terms["commission_months"],terms["active"],now,terms["discount_by_months"],partner_id))
                 result = partner_payload(connection, connection.execute("SELECT * FROM referral_partners WHERE id=?", (partner_id,)).fetchone())
                 result["accountUsername"] = username
             self._json(HTTPStatus.OK, {"partner":result})

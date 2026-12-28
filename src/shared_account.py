@@ -2,6 +2,7 @@
 import html
 import io
 import os
+import re
 from datetime import datetime, timezone
 
 import aiohttp
@@ -25,6 +26,7 @@ class DeviceForm(StatesGroup):
 
 class PurchaseForm(StatesGroup):
     first_device_name = State()
+    promo = State()
 
 
 class APIError(Exception):
@@ -72,13 +74,16 @@ def keyboard(account=None):
             kb.button(text="➕ Добавить подключение", callback_data="shared:add")
         kb.button(text="🔄 Обновить", callback_data="shared:menu")
         kb.button(text="💳 Оплатить / продлить", callback_data="shared:purchase")
+        kb.button(text="Ввести промокод", callback_data="shared:promo")
         if not account.get("hasPassword"):
             kb.button(text="Создать вход на сайте", callback_data="shared:register")
     else:
         kb.button(text="Создать логин и пароль", callback_data="shared:signup")
         kb.button(text="Продолжить только в Telegram", callback_data="shared:guest")
+        kb.button(text="Ввести промокод", callback_data="shared:promo")
         kb.button(text="Привязать существующий кабинет", url=SITE + "/account/#telegram")
         kb.button(text="Проверить привязку", callback_data="shared:menu")
+    kb.button(text="Тарифы в Mini App", url="https://t.me/GetTopVPN_bot/app")
     kb.button(text="Кабинет на сайте", url=SITE + "/account/")
     kb.button(text="Поддержка", url=SITE + "/support/")
     kb.adjust(1)
@@ -115,6 +120,52 @@ async def show(message, tid, edit=False, account=None):
         await message.answer(text, parse_mode="HTML", reply_markup=kb.as_markup())
 
 
+async def mini_app_checkout(message, state, match):
+    tid = message.from_user.id
+    months, platform, code = match.groups()
+    payload = {"months": int(months), "promoCode": code or ""}
+    quote = (await api(tid, "POST", "/payments/quote", payload))["quote"]
+    if code and not quote["firstPayment"]:
+        raise APIError("Промокод действует только на первую оплату.")
+    account = await account_for(tid)
+    if not account:
+        await api(tid, "POST", "/internal/telegram/create", {"telegramId": tid})
+        account = await account_for(tid)
+    if not account:
+        raise APIError("Не удалось открыть кабинет. Попробуйте ещё раз.")
+    if code:
+        await api(tid, "POST", "/internal/telegram/promo", {"promoCode": code})
+    if not account["devices"]:
+        names = {"ios":"iPhone / iPad", "android":"Android", "windows":"Windows",
+                 "macos":"macOS", "linux":"Linux", "renew":"Основное подключение"}
+        await state.update_data(first_device_name=names[platform])
+    kb = InlineKeyboardBuilder()
+    kb.button(text=f"Перейти к оплате {quote['amount']} ₽", callback_data=f"shared:buy:{months}")
+    kb.button(text="Выбрать другой тариф", callback_data="shared:purchase")
+    kb.button(text="Кабинет", callback_data="shared:menu")
+    kb.adjust(1)
+    discount = f" · скидка {quote['discountPercent']}%" if quote["discountPercent"] else ""
+    await message.answer(f"Подписка на {months} мес.{discount}", reply_markup=kb.as_markup())
+
+
+async def apply_promo(message, tid, state, code):
+    account = await account_for(tid)
+    if not account:
+        await api(tid, "POST", "/payments/quote", {"months": 1, "promoCode": code})
+        await state.set_state(None)
+        await state.update_data(promo=code)
+        await message.answer(f"Промокод {code} будет применён при регистрации. Выберите способ входа.")
+        await show(message, tid)
+        return
+    result = await api(tid, "POST", "/internal/telegram/promo", {"promoCode": code})
+    await state.clear()
+    kb = InlineKeyboardBuilder()
+    kb.button(text="Выбрать тариф", callback_data="shared:purchase")
+    kb.button(text="Кабинет", callback_data="shared:menu")
+    kb.adjust(1)
+    await message.answer(f"Промокод {result['code']} применён к первой оплате.", reply_markup=kb.as_markup())
+
+
 @router.message(Command("start", "menu", "connect", "stats", "renew", "link"))
 async def entry(message: Message, state: FSMContext):
     if message.chat.type != "private":
@@ -122,10 +173,25 @@ async def entry(message: Message, state: FSMContext):
         return
     try:
         args = (message.text or "").split(maxsplit=1)
+        if len(args) == 2 and args[1].startswith("buy_"):
+            match = re.fullmatch(r"buy_(1|3|6|12)_(ios|android|windows|macos|linux|renew)(?:_ref_([A-Z0-9][A-Z0-9_-]{2,31}))?", args[1])
+            if not match:
+                raise APIError("Выберите тариф заново в Mini App.")
+            await state.clear()
+            await mini_app_checkout(message, state, match)
+            return
+        if len(args) == 2 and args[1].startswith("ref_"):
+            await state.clear()
+            await apply_promo(message, message.from_user.id, state, args[1][4:].upper())
+            return
         if len(args) == 2 and args[1].startswith("link_"):
             await api(message.from_user.id, "POST", "/internal/telegram/link",
                       {"telegramId": message.from_user.id, "code": args[1][5:]})
             await message.answer("✅ Telegram привязан к кабинету.")
+            promo = (await state.get_data()).get("promo")
+            if promo:
+                await apply_promo(message, message.from_user.id, state, promo)
+                return
         else:
             await account_for(message.from_user.id)
         await state.clear()
@@ -153,17 +219,28 @@ async def actions(callback: CallbackQuery, state: FSMContext):
         return
     try:
         parts = callback.data.split(":")
-        if len(parts) < 2 or parts[1] not in {"menu", "add", "guest", "signup", "register", "purchase", "buy", "payment", "device", "rename", "key", "conf", "delete", "confirm"}:
+        if len(parts) < 2 or parts[1] not in {"menu", "add", "guest", "signup", "register", "purchase", "promo", "buy", "payment", "device", "rename", "key", "conf", "delete", "confirm"}:
             return
         action = parts[1]
-        if action not in {"menu", "add", "guest", "signup", "register", "purchase"} and len(parts) != 3:
+        if action not in {"menu", "add", "guest", "signup", "register", "purchase", "promo"} and len(parts) != 3:
             return
         account = await account_for(tid)
+        if action == "promo":
+            await state.set_state(PurchaseForm.promo)
+            kb = InlineKeyboardBuilder()
+            kb.button(text="Отмена", callback_data="shared:menu")
+            await callback.message.answer("Введите промокод для первой оплаты:", reply_markup=kb.as_markup())
+            return
         if action in {"guest", "signup"} and not account:
             await api(tid, "POST", "/internal/telegram/create", {"telegramId":tid})
             account = await account_for(tid)
             if not account:
                 raise APIError("Не удалось создать профиль. Попробуйте ещё раз.")
+            promo = (await state.get_data()).get("promo")
+            if promo:
+                await apply_promo(callback.message, tid, state, promo)
+                if action == "guest":
+                    return
             if action == "guest":
                 await show(callback.message, tid, account=account)
                 return
@@ -268,6 +345,14 @@ async def name_received(message: Message, state: FSMContext):
         result = await api(message.from_user.id, "PATCH" if did else "POST", "/devices/"+did if did else "/devices", {"name":name})
         await state.clear()
         await show(message, message.from_user.id, account=result["account"])
+    except APIError as error:
+        await message.answer(str(error))
+
+
+@router.message(PurchaseForm.promo, F.text, F.chat.type == "private")
+async def promo_received(message: Message, state: FSMContext):
+    try:
+        await apply_promo(message, message.from_user.id, state, message.text.strip().upper())
     except APIError as error:
         await message.answer(str(error))
 
