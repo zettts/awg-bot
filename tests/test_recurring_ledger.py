@@ -1,4 +1,6 @@
 import importlib.util
+import hashlib
+import hmac
 import pathlib
 import sqlite3
 import unittest
@@ -32,6 +34,60 @@ class RecurringLedgerTests(unittest.TestCase):
         sub = self.db.execute("SELECT * FROM recurring_subscriptions").fetchone()
         self.assertEqual(sub['next_charge_at'], 1000 + 7 * 86400)
 
+    def test_new_binding_requires_consent_and_explicit_discount(self):
+        self.db.execute("DELETE FROM recurring_subscriptions")
+        kwargs = dict(subscription_id='s', account_id='account', months=1,
+                      first_amount=300, regular_amount=300, promo_code=None,
+                      partner_id=None, device_name='phone', consent=True, now=100)
+        with self.assertRaises(ValueError):
+            ledger.create_binding(self.db, **{**kwargs, 'consent': False})
+        with self.assertRaises(ValueError):
+            ledger.create_binding(self.db, **{**kwargs, 'first_amount': 270})
+        row, created = ledger.create_binding(self.db, **kwargs)
+        self.assertTrue(created)
+        self.assertEqual(row['first_amount'], 300)
+        same, created = ledger.create_binding(self.db, **{**kwargs, 'subscription_id': 'other'})
+        self.assertFalse(created)
+        self.assertEqual(same['id'], 's')
+
+    def test_binding_request_is_stable_and_shows_regular_price(self):
+        sub = self.db.execute("SELECT * FROM recurring_subscriptions").fetchone()
+        request, key = ledger.binding_request(sub, 'terminal')
+        self.assertEqual(request['display_amount_rub'], '850.00')
+        self.assertEqual(request['display_interval'], 'quarter')
+        self.assertEqual(key, 'topvpn-bind-sub')
+        with self.assertRaises(ValueError):
+            ledger.save_binding_response(self.db, 'sub', {'id': 'provider', 'pay_url': 'http://example.com'}, 101)
+        ledger.save_binding_response(self.db, 'sub', {'id': 'provider', 'pay_url': 'https://pay.example/path'}, 101)
+        with self.assertRaises(ValueError):
+            ledger.save_binding_response(self.db, 'sub', {'id': 'other', 'pay_url': 'https://pay.example/path'}, 102)
+
+    def test_callback_signature_uses_raw_bytes(self):
+        raw = b'{"status": "paid"}'
+        signature = hmac.new(b'secret', b'123.' + raw, hashlib.sha256).hexdigest()
+        self.assertTrue(ledger.verify_callback(raw, '123', signature, 'secret'))
+        self.assertFalse(ledger.verify_callback(b'{"status":"paid"}', '123', signature, 'secret'))
+        self.assertFalse(ledger.verify_callback(raw, '124', signature, 'secret'))
+        self.assertFalse(ledger.verify_callback(raw, '123', signature, ''))
+
+    def test_debit_submission_reuses_persisted_key_and_refuses_cancellation(self):
+        self.db.execute("UPDATE recurring_subscriptions SET provider_id='provider-sub'")
+        ledger.confirm_binding(self.db, 'sub', 'active', 'enabled', 1000)
+        debit = ledger.reserve_due_debit(self.db, 'sub', 'debit', 1000 + 7 * 86400)
+        sub = self.db.execute("SELECT * FROM recurring_subscriptions").fetchone()
+        calls = []
+        def request(*args, **kwargs):
+            calls.append((args, kwargs))
+            return {'status': 'pending'}
+        ledger.send_debit(sub, debit, request)
+        ledger.send_debit(sub, debit, request)
+        self.assertEqual(calls[0], calls[1])
+        self.assertEqual(calls[0][0][2], {'amount': '765.00'})
+        ledger.request_cancellation(self.db, 'sub', 2000)
+        cancelled = self.db.execute("SELECT * FROM recurring_subscriptions").fetchone()
+        with self.assertRaises(ValueError):
+            ledger.send_debit(cancelled, debit, request)
+
     def test_reservations_are_idempotent_and_use_first_price(self):
         ledger.confirm_binding(self.db, 'sub', 'active', 'enabled', 1000)
         due = 1000 + 7 * 86400
@@ -56,7 +112,7 @@ class RecurringLedgerTests(unittest.TestCase):
         self.db.execute("UPDATE recurring_subscriptions SET provider_id='provider-sub'")
         ledger.confirm_binding(self.db, 'sub', 'active', 'enabled', 1000)
         ledger.reserve_due_debit(self.db, 'sub', 'd', 1000 + 7 * 86400)
-        payment = {'id': 'payment', 'subscription_id': 'provider-sub', 'status': 'paid', 'amount': '765.00'}
+        payment = {'id': 'payment', 'subscription_id': 'provider-sub', 'status': 'paid', 'amount': '765.00', 'currency': 'RUB'}
         with self.assertRaises(ValueError):
             ledger.record_provider_payment(self.db, 'd', {**payment, 'amount': '850.00'}, 'provider-sub', 9)
         with self.assertRaises(ValueError):
@@ -65,6 +121,18 @@ class RecurringLedgerTests(unittest.TestCase):
         self.assertTrue(ledger.record_provider_payment(self.db, 'd', payment, 'provider-sub', 10))
         self.assertFalse(ledger.record_provider_payment(self.db, 'd', payment, 'provider-sub', 11))
         self.assertEqual(self.db.execute("SELECT status FROM recurring_subscriptions").fetchone()[0], 'trial')
+
+    def test_late_payment_does_not_reverse_cancellation(self):
+        self.db.execute("UPDATE recurring_subscriptions SET provider_id='provider-sub'")
+        ledger.confirm_binding(self.db, 'sub', 'active', 'enabled', 1000)
+        due = 1000 + 7 * 86400
+        ledger.reserve_due_debit(self.db, 'sub', 'd', due)
+        ledger.request_cancellation(self.db, 'sub', due)
+        payment = {'id': 'payment', 'subscription_id': 'provider-sub', 'status': 'paid', 'amount': '765', 'currency': 'RUB'}
+        ledger.record_provider_payment(self.db, 'd', payment, 'provider-sub', due)
+        self.assertTrue(ledger.complete_fulfillment(self.db, 'd', due + 86400, due))
+        self.assertFalse(ledger.complete_fulfillment(self.db, 'd', due + 86400, due))
+        self.assertEqual(self.db.execute("SELECT status FROM recurring_subscriptions").fetchone()[0], 'cancel_pending')
 
 
 if __name__ == '__main__':
