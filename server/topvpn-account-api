@@ -29,7 +29,7 @@ ROLLYPAY_WEBHOOK_SECRET = os.environ.get("ROLLYPAY_WEBHOOK_SECRET", "")
 ROLLYPAY_TEST_MODE = os.environ.get("ROLLYPAY_TEST_MODE", "true").lower() in ("1", "true", "yes")
 # RollyPay does not provide sandbox for recurring operations. Remains disabled
 # until the complete integration and its cancellation path have been verified.
-RECURRING_ENABLED = False  # Do not enable until the complete billing cycle is verified.
+RECURRING_ENABLED = os.environ.get("TOPVPN_RECURRING_ENABLED", "false").lower() in ("1", "true", "yes")
 PUBLIC_ACCOUNT_URL = os.environ.get("TOPVPN_PUBLIC_ACCOUNT_URL", "https://topvpn.site/account/")
 PUBLIC_SITE_URL = os.environ.get("TOPVPN_PUBLIC_SITE_URL", "https://topvpn.site").rstrip("/")
 SMTP_HOST = os.environ.get("TOPVPN_EMAIL_SMTP_HOST", "")
