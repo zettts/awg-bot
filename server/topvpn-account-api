@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64, calendar, hashlib, hmac, json, os, re, secrets, smtplib, sqlite3, ssl, subprocess, sys, tempfile, threading, time, unicodedata, urllib.error, urllib.request, uuid
+from decimal import Decimal, InvalidOperation
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from email.message import EmailMessage
@@ -30,6 +31,7 @@ ROLLYPAY_TEST_MODE = os.environ.get("ROLLYPAY_TEST_MODE", "true").lower() in ("1
 # RollyPay does not provide sandbox for recurring operations. Remains disabled
 # until the complete integration and its cancellation path have been verified.
 RECURRING_ENABLED = os.environ.get("TOPVPN_RECURRING_ENABLED", "false").lower() in ("1", "true", "yes")
+ROLLYPAY_CALLBACK_ENABLED = os.environ.get("TOPVPN_ROLLYPAY_CALLBACK_ENABLED", "false").lower() in ("1", "true", "yes")
 PUBLIC_ACCOUNT_URL = os.environ.get("TOPVPN_PUBLIC_ACCOUNT_URL", "https://topvpn.site/account/")
 PUBLIC_SITE_URL = os.environ.get("TOPVPN_PUBLIC_SITE_URL", "https://topvpn.site").rstrip("/")
 SMTP_HOST = os.environ.get("TOPVPN_EMAIL_SMTP_HOST", "")
@@ -1033,6 +1035,13 @@ def process_rollypay_event(digest):
             if status == "paid" and not settle_recurring_debit(subscription, debit):
                 raise RuntimeError("recurring entitlement not yet provisioned")
     elif existing:
+        try:
+            valid_amount = Decimal(str(payment.get("amount"))) == Decimal(existing["amount"])
+        except InvalidOperation:
+            valid_amount = False
+        if (not valid_amount or (payment.get("payment_currency") or payment.get("currency")) != "RUB" or
+            payment.get("order_id") != existing["order_id"] or bool(payment.get("test", False)) != bool(existing["test"])):
+            raise ValueError("provider payment does not match invoice")
         with db() as connection:
             connection.execute("UPDATE payments SET status=?,updated_at=? WHERE id=?", (status, int(time.time()), existing["id"]))
             if status in ("refunded", "chargeback", "reversed"):
@@ -1576,7 +1585,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error":"invalid_promo_code", "message":str(error)})
 
     def _recurring_ready_account(self):
-        if not RECURRING_ENABLED or not ROLLYPAY_WEBHOOK_SECRET:
+        if not RECURRING_ENABLED or not ROLLYPAY_CALLBACK_ENABLED or not ROLLYPAY_WEBHOOK_SECRET:
             self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "recurring_not_ready"})
             return None
         account = self._account()
@@ -1592,7 +1601,7 @@ class Handler(BaseHTTPRequestHandler):
         if length <= 0 or length > 16384:
             self._json(400, {"error": "invalid_length"}); return
         raw = self.rfile.read(length)
-        if not RECURRING_ENABLED or not ROLLYPAY_WEBHOOK_SECRET:
+        if not ROLLYPAY_CALLBACK_ENABLED or not ROLLYPAY_WEBHOOK_SECRET:
             self._json(503, {"error": "callback_not_ready"}); return
         if not recurring_ledger.verify_callback(raw, self.headers.get("X-Timestamp", ""),
                                                 self.headers.get("X-Signature", ""), ROLLYPAY_WEBHOOK_SECRET):
@@ -1604,6 +1613,8 @@ class Handler(BaseHTTPRequestHandler):
         if not isinstance(event, dict):
             self._json(400, {"error": "invalid_event"}); return
         payment_id, kind = event.get("payment_id"), event.get("event_type")
+        if isinstance(kind, str) and not kind.startswith("payment."):
+            self._json(200, {"ok": True}); return
         if not isinstance(payment_id, str) or not payment_id or not isinstance(kind, str) or len(payment_id) > 256 or len(kind) > 128:
             self._json(400, {"error": "invalid_event"}); return
         if event.get("test") is True:
@@ -2765,13 +2776,15 @@ if __name__ == "__main__":
     initialize()
     def recurring_worker():
         while True:
-            if RECURRING_ENABLED:
+            if RECURRING_ENABLED or ROLLYPAY_CALLBACK_ENABLED:
                 try:
-                    with db() as connection:
-                        ids = [row[0] for row in connection.execute("""SELECT s.id FROM recurring_subscriptions s
-                            WHERE s.status IN ('binding','trial','active','cancel_pending')
-                               OR EXISTS (SELECT 1 FROM recurring_debits d WHERE d.subscription_id=s.id
-                                   AND (d.status IN ('reserved','pending') OR (d.status='paid' AND d.fulfilled_at IS NULL)))""")]
+                    ids = []
+                    if RECURRING_ENABLED:
+                        with db() as connection:
+                            ids = [row[0] for row in connection.execute("""SELECT s.id FROM recurring_subscriptions s
+                                WHERE s.status IN ('binding','trial','active','cancel_pending')
+                                   OR EXISTS (SELECT 1 FROM recurring_debits d WHERE d.subscription_id=s.id
+                                       AND (d.status IN ('reserved','pending') OR (d.status='paid' AND d.fulfilled_at IS NULL)))""")]
                     for subscription_id in ids:
                         try:
                             process_recurring_subscription(subscription_id)

@@ -13,6 +13,36 @@ from unittest.mock import patch
 
 
 class RecurringApiTests(unittest.TestCase):
+    def test_one_off_callback_verifies_invoice_and_grants_once(self):
+        path = pathlib.Path(__file__).resolve().parents[1] / 'server' / 'topvpn-account-api'
+        namespace = runpy.run_path(str(path)); process = namespace['process_rollypay_event']; g = process.__globals__
+        clients = {}
+        def get_client(email): return {'client':clients[email]} if email in clients else None
+        def xui_request(method, route, payload=None):
+            client=payload['client'];clients[client['email']]=client.copy()
+        def update(email, **changes):
+            if email not in clients:return False
+            clients[email].update(changes);return True
+        payment = {'payment_id':'provider-payment','order_id':'order','amount':'300.00','payment_currency':'RUB','status':'paid','test':False}
+        with tempfile.TemporaryDirectory() as directory:
+            g['DB_PATH'] = str(pathlib.Path(directory) / 'accounts.db');g['initialize']()
+            g['xui_get_client']=get_client;g['xui_request']=xui_request;g['update_xui_client']=update
+            g['rollypay_request']=lambda *args,**kwargs: payment.copy()
+            with g['db']() as db:
+                db.execute("INSERT INTO accounts(id,username,token_hash,status,created_at,updated_at) VALUES('a','username','token','active',1,1)")
+                db.execute("""INSERT INTO payments(id,account_id,provider_id,order_id,months,platform,amount,status,test,created_at,updated_at,device_name)
+                    VALUES('p','a','provider-payment','order',1,'universal',300,'created',0,1,1,'phone')""")
+                db.executemany("INSERT INTO recurring_callback_events(digest,payment_id,event_type,created_at) VALUES(?,'provider-payment','payment.paid',1)", [('e1',),('e2',)])
+            payment['amount']='301.00'
+            with self.assertRaises(ValueError):process('e1')
+            payment['amount']='300.00'
+            process('e1')
+            with g['db']() as db: expiry=db.execute("SELECT subscription_expires_at FROM accounts WHERE id='a'").fetchone()[0]
+            process('e2')
+            with g['db']() as db:
+                self.assertEqual(db.execute("SELECT subscription_expires_at FROM accounts WHERE id='a'").fetchone()[0],expiry)
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM devices").fetchone()[0],1)
+
     def test_pending_debit_is_reconciled_after_cancellation_without_resending(self):
         path = pathlib.Path(__file__).resolve().parents[1] / 'server' / 'topvpn-account-api'
         namespace = runpy.run_path(str(path))
@@ -55,6 +85,7 @@ class RecurringApiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             g['DB_PATH'] = str(pathlib.Path(directory) / 'accounts.db')
             g['RECURRING_ENABLED'] = True
+            g['ROLLYPAY_CALLBACK_ENABLED'] = True
             g['ROLLYPAY_WEBHOOK_SECRET'] = 'secret'
             g['initialize']()
             server = ThreadingHTTPServer(('127.0.0.1', 0), handler)
@@ -203,6 +234,7 @@ class RecurringApiTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             globals_['DB_PATH'] = str(pathlib.Path(directory) / 'accounts.db')
             globals_['RECURRING_ENABLED'] = True
+            globals_['ROLLYPAY_CALLBACK_ENABLED'] = True
             globals_['ROLLYPAY_WEBHOOK_SECRET'] = 'test-secret'
             globals_['ROLLYPAY_TERMINAL_ID'] = 'terminal'
             globals_['rollypay_request'] = provider
