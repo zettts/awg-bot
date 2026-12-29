@@ -23,7 +23,7 @@ ALLOWED_ORIGINS = {
     for value in os.environ.get("TOPVPN_ACCOUNT_ORIGINS", os.environ.get("TOPVPN_ACCOUNT_ORIGIN", "https://gotopvpn.github.io")).split(",")
     if value.strip()
 }
-ROLLYPAY_API_URL = os.environ.get("ROLLYPAY_API_URL", "https://api.rollypay.io/api/v1")
+ROLLYPAY_API_URL = os.environ.get("ROLLYPAY_API_URL", "https://rollypay.io/api/v1")
 ROLLYPAY_API_KEY = os.environ.get("ROLLYPAY_API_KEY", "")
 ROLLYPAY_TERMINAL_ID = os.environ.get("ROLLYPAY_TERMINAL_ID", "")
 ROLLYPAY_WEBHOOK_SECRET = os.environ.get("ROLLYPAY_WEBHOOK_SECRET", "")

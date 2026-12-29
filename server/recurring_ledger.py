@@ -159,9 +159,6 @@ def binding_request(subscription, terminal_id):
         'payer_id': subscription['account_id'],
         'display_amount_rub': f"{subscription['regular_amount']:.2f}",
         'display_interval': INTERVALS[months],
-        'merchant_subscription_ref': subscription['id'],
-        'description': ('TopVPN: 7 дней бесплатно, далее оплата выбранного тарифа'
-                        if subscription['trial_eligible'] else 'TopVPN: оплата выбранного тарифа'),
     }, f"topvpn-bind-{subscription['id']}"
 
 
