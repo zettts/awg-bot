@@ -286,18 +286,12 @@ async def actions(callback: CallbackQuery, state: FSMContext):
                 return
             await state.update_data(trial_months=int(parts[2]), trial_first=quote["amount"], trial_regular=quote["baseAmount"],
                                     trial_available=quote["trialAvailable"], trial_device=device_name or "Основное подключение")
-            date = (datetime.now(timezone.utc) + timedelta(days=7)).strftime("%d.%m.%Y")
             kb = InlineKeyboardBuilder()
-            kb.button(text="Согласен, привязать счёт", callback_data="shared:trialconfirm:"+parts[2])
+            kb.button(text="Подключить", callback_data="shared:trialconfirm:"+parts[2])
             kb.button(text="Выбрать другой тариф", callback_data="shared:purchase")
             kb.button(text="Отмена", callback_data="shared:menu"); kb.adjust(1)
-            first_text = (f"7 дней бесплатно после привязки счёта СБП. Сегодня — 0 ₽. Через 7 дней, ориентировочно {date}, спишется {quote['amount']} ₽. "
-                          if quote["trialAvailable"] else f"Пробный период уже использован. После привязки счёта СБП спишется {quote['amount']} ₽. ")
-            await callback.message.answer(
-                first_text +
-                f"Затем каждые {parts[2]} мес. — {quote['baseAmount']} ₽. "
-                "Промокод действует только на первое списание. Автопродление можно отменить в боте или кабинете до списания. "
-                "Точную дату покажем после привязки. Нажимая «Согласен», вы подтверждаете эти условия.", reply_markup=kb.as_markup())
+            text = "7 дней бесплатно" if quote["trialAvailable"] else "Подключить подписку"
+            await callback.message.answer(text, reply_markup=kb.as_markup())
             return
         if action == "trialconfirm":
             purchase_data = await state.get_data()
@@ -309,7 +303,7 @@ async def actions(callback: CallbackQuery, state: FSMContext):
                 "expectedTrialAvailable":purchase_data["trial_available"]})
             sub = result["subscription"]
             await state.clear()
-            kb = InlineKeyboardBuilder(); kb.button(text="Привязать счёт СБП", url=sub["payUrl"])
+            kb = InlineKeyboardBuilder(); kb.button(text="Подключить", url=sub["payUrl"])
             kb.button(text="Проверить привязку", callback_data="shared:recurring"); kb.adjust(1)
             await callback.message.answer("Привязка бесплатна. Подтвердите её в банке, затем вернитесь и проверьте статус.", reply_markup=kb.as_markup())
             return
