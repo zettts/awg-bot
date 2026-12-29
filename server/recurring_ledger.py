@@ -125,7 +125,7 @@ def trial_available(connection, account_id):
 
 
 def create_binding(connection, *, subscription_id, account_id, months, first_amount,
-                   regular_amount, promo_code, partner_id, device_name, consent, now, commission_percent=0):
+                   regular_amount, promo_code, partner_id, device_name, consent, now, commission_percent=0, trial_eligible=True):
     """Save the agreed terms before any provider request is sent."""
     if consent is not True:
         raise ValueError('explicit recurring consent required')
@@ -145,7 +145,7 @@ def create_binding(connection, *, subscription_id, account_id, months, first_amo
          consent_at,created_at,updated_at)
         VALUES (?,?,'binding',?,?,?,?,?,?,?,?,?,?,?)""",
         (subscription_id, account_id, months, first_amount, regular_amount, promo_code or None,
-         partner_id, device_name, commission_percent, int(trial_available(connection, account_id)), now, now, now))
+         partner_id, device_name, commission_percent, int(trial_eligible and trial_available(connection, account_id)), now, now, now))
     return connection.execute("SELECT * FROM recurring_subscriptions WHERE id=?", (subscription_id,)).fetchone(), True
 
 

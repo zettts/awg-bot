@@ -74,7 +74,8 @@ def keyboard(account=None):
             kb.button(text="➕ Добавить подключение", callback_data="shared:add")
         kb.button(text="🔄 Обновить", callback_data="shared:menu")
         kb.button(text="💳 Оплатить / продлить", callback_data="shared:purchase")
-        kb.button(text="⚙️ Автопродление", callback_data="shared:recurring")
+        if account.get("recurringAvailable"):
+            kb.button(text="⚙️ Автопродление", callback_data="shared:recurring")
         kb.button(text="Ввести промокод", callback_data="shared:promo")
         if not account.get("hasPassword"):
             kb.button(text="Создать вход на сайте", callback_data="shared:register")
@@ -274,6 +275,15 @@ async def actions(callback: CallbackQuery, state: FSMContext):
                 await callback.message.answer("Сначала задайте название первого подключения, затем выберите тариф.")
                 return
             quote = (await api(tid, "POST", "/payments/quote", {"months":int(parts[2])}))["quote"]
+            if not quote.get("recurringAvailable"):
+                result = await api(tid, "POST", "/payments", {"months": int(parts[2]), "deviceName": device_name})
+                await state.clear()
+                kb = InlineKeyboardBuilder()
+                kb.button(text=f"Оплатить {result['amount']} ₽", url=result["payUrl"])
+                kb.button(text="Проверить оплату", callback_data="shared:payment:" + result["paymentId"])
+                kb.adjust(1)
+                await callback.message.answer("После оплаты вернитесь в бот и нажмите «Проверить оплату».", reply_markup=kb.as_markup())
+                return
             await state.update_data(trial_months=int(parts[2]), trial_first=quote["amount"], trial_regular=quote["baseAmount"],
                                     trial_available=quote["trialAvailable"], trial_device=device_name or "Основное подключение")
             date = (datetime.now(timezone.utc) + timedelta(days=7)).strftime("%d.%m.%Y")

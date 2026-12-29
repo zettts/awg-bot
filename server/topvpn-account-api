@@ -247,6 +247,10 @@ def normalize_referral_code(value):
     return value if re.fullmatch(r"[A-Z0-9][A-Z0-9_-]{2,31}", value) else ""
 
 
+def recurring_available():
+    return bool(RECURRING_ENABLED and ROLLYPAY_CALLBACK_ENABLED and ROLLYPAY_WEBHOOK_SECRET)
+
+
 def has_paid_subscription(connection, account_id):
     if not account_id:
         return False
@@ -536,6 +540,7 @@ def account_payload(account):
             "createdAt": account["created_at"], "subscriptionExpiresAt": int(expiry or 0),
             "email": profile["email"] or "", "emailVerified": bool(profile["email_verified_at"]),
             "pendingEmail": profile["pending_email"] or "",
+            "recurringAvailable": recurring_available(),
             "deviceLimit": MAX_DEVICES, "devices": payloads, "subscriptions": payloads}
 
 def send_due_subscription_notifications():
@@ -1576,7 +1581,9 @@ class Handler(BaseHTTPRequestHandler):
             with db() as connection:
                 quote = referral_quote(connection, months, account["id"] if account else None,
                     payload.get("promoCode") or payload.get("referralCode") or "", explicit=bool(payload.get("promoCode")))
-                quote["trialAvailable"] = recurring_ledger.trial_available(connection, account["id"]) if account else True
+                quote["recurringAvailable"] = recurring_available()
+                quote["trialAvailable"] = quote["recurringAvailable"] and quote["firstPayment"] and (
+                    not account or recurring_ledger.trial_available(connection, account["id"]))
             partner = quote.pop("partner")
             if partner and quote["firstPayment"]:
                 quote["discountByMonths"] = partner_discounts(partner)
@@ -1585,7 +1592,7 @@ class Handler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error":"invalid_promo_code", "message":str(error)})
 
     def _recurring_ready_account(self):
-        if not RECURRING_ENABLED or not ROLLYPAY_CALLBACK_ENABLED or not ROLLYPAY_WEBHOOK_SECRET:
+        if not recurring_available():
             self._json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "recurring_not_ready"})
             return None
         account = self._account()
@@ -1649,14 +1656,14 @@ class Handler(BaseHTTPRequestHandler):
                         type(payload.get("expectedTrialAvailable")) is not bool or
                         payload["expectedFirstAmount"] != quote["amount"] or
                         payload["expectedRegularAmount"] != quote["baseAmount"] or
-                        payload["expectedTrialAvailable"] != recurring_ledger.trial_available(connection, account["id"])):
+                        payload["expectedTrialAvailable"] != (quote["firstPayment"] and recurring_ledger.trial_available(connection, account["id"]))):
                         self._json(409, {"error": "price_changed", "message": "Цена изменилась. Проверьте условия и подтвердите снова."}); return
                     partner = quote["partner"]
                     subscription, created = recurring_ledger.create_binding(
                         connection, subscription_id=str(uuid.uuid4()), account_id=account["id"],
                         months=months, first_amount=quote["amount"], regular_amount=quote["baseAmount"],
                         promo_code=quote["promoCode"], partner_id=partner["id"] if partner else None,
-                        device_name=name, consent=True, now=now,
+                        device_name=name, consent=True, now=now, trial_eligible=quote["firstPayment"],
                         commission_percent=partner["commission_percent"] if partner and quote["firstPayment"] else 0)
                     if created:
                         bind_referral(connection, account["id"], partner, now)
@@ -1664,7 +1671,14 @@ class Handler(BaseHTTPRequestHandler):
                           subscription["first_amount"] != quote["amount"] or subscription["device_name"] != name):
                         self._json(409, {"error": "recurring_already_exists"}); return
                 if not subscription["provider_id"]:
-                    result = recurring_ledger.send_binding(subscription, ROLLYPAY_TERMINAL_ID, rollypay_request)
+                    try:
+                        result = recurring_ledger.send_binding(subscription, ROLLYPAY_TERMINAL_ID, rollypay_request)
+                    except urllib.error.HTTPError as error:
+                        if error.code == 400:
+                            with db() as connection:
+                                connection.execute("""UPDATE recurring_subscriptions SET status='cancelled',updated_at=?
+                                    WHERE id=? AND status='binding' AND provider_id IS NULL""", (int(time.time()), subscription["id"]))
+                        raise
                     with db() as connection:
                         recurring_ledger.save_binding_response(connection, subscription["id"], result, now)
                         subscription = connection.execute("SELECT * FROM recurring_subscriptions WHERE id=?", (subscription["id"],)).fetchone()
@@ -1673,7 +1687,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(422, {"error": "invalid_promo_code", "message": str(error)})
             except (ValueError, sqlite3.IntegrityError, RuntimeError, urllib.error.URLError, TimeoutError, json.JSONDecodeError) as error:
                 print(f"Recurring binding failed: {type(error).__name__}", flush=True)
-                self._json(503, {"error": "recurring_provider_unavailable"})
+                self._json(503, {"error": "recurring_provider_unavailable", "message": "Не удалось привязать счёт. Попробуйте позже."})
 
     @staticmethod
     def _recurring_public(subscription):
@@ -2292,6 +2306,11 @@ class Handler(BaseHTTPRequestHandler):
             self._json(HTTPStatus.UNPROCESSABLE_ENTITY, {"error":"invalid_purchase"}); return
         lock = CHECKOUT_LOCKS[hash(account["id"]) % len(CHECKOUT_LOCKS)]
         with lock:
+            with db() as connection:
+                active = connection.execute("SELECT 1 FROM recurring_subscriptions WHERE account_id=? AND status != 'cancelled'", (account["id"],)).fetchone()
+            if active:
+                self._json(409, {"error": "recurring_already_exists", "message": "У вас уже есть подписка с автопродлением. Проверьте её в кабинете."})
+                return
             self._issue_invoice(account, months, device_name, platform, payload)
 
     def _issue_invoice(self, account, months, device_name, platform, payload):
