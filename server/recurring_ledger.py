@@ -154,9 +154,15 @@ def binding_request(subscription, terminal_id):
     months = subscription['months']
     if months not in PERIODS or not terminal_id:
         raise ValueError('invalid subscription configuration')
+    account_id = subscription['account_id']
+    if not isinstance(account_id, str) or not account_id:
+        raise ValueError('invalid account id')
+    # RollyPay recommends a short Latin/alphanumeric payer_id. Internal account
+    # ids are UUIDs with hyphens, so derive a stable provider-safe identifier.
+    payer_id = 'tv' + hashlib.sha256(account_id.encode('utf-8')).hexdigest()[:24]
     return {
         'terminal_id': terminal_id,
-        'payer_id': subscription['account_id'],
+        'payer_id': payer_id,
         'display_amount_rub': f"{subscription['regular_amount']:.2f}",
         'display_interval': INTERVALS[months],
     }, f"topvpn-bind-{subscription['id']}"
