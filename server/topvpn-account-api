@@ -62,6 +62,7 @@ GOOGLE_PLAY_TOKEN_LOCK = threading.Lock()
 USERNAME_RE = re.compile(r"^[a-z][a-z0-9_]{2,23}$")
 PLATFORMS = {"ios", "android", "windows", "macos", "linux"}
 TARIFFS = {1: 300, 3: 850, 6: 1600, 12: 3000}
+TEST_TARIFF_ACCOUNT_ID = os.environ.get("TOPVPN_TEST_TARIFF_ACCOUNT_ID", "")
 BOT_API_TOKEN = os.environ.get("TOPVPN_BOT_API_TOKEN", "")
 MAX_DEVICES = 5
 DEVICES_LOCK = threading.RLock()
@@ -272,6 +273,11 @@ def partner_discounts(partner):
 def referral_quote(connection, months, account_id=None, code="", explicit=False):
     if months not in TARIFFS:
         raise ReferralError("Выберите тариф")
+    if TEST_TARIFF_ACCOUNT_ID and account_id == TEST_TARIFF_ACCOUNT_ID:
+        if months != 1 or code:
+            raise ReferralError("Для тестового аккаунта доступен тариф 1 ₽ в месяц")
+        return {"months": 1, "baseAmount": 1, "amount": 1, "discountPercent": 0,
+                "promoCode": "", "partner": None, "firstPayment": not has_paid_subscription(connection, account_id)}
     attribution = connection.execute("SELECT * FROM referral_attributions WHERE account_id=?", (account_id,)).fetchone() if account_id else None
     code = normalize_referral_code(code)
     if explicit and not code:
