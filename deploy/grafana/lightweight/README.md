@@ -9,3 +9,9 @@
 Конфигурация: `/etc/topvpn-metrics/scrape.yml`, systemd units `/etc/systemd/system/topvpn-{node-exporter,vmagent}.service`, очередь `/var/lib/topvpn-vmagent` (ограничена 100 МБ). Ключ `/etc/topvpn-metrics/grafana-token`, права root:topvpn-metrics 0640; секреты не помещать в Git. Для восстановления установите полученные из официальных источников бинарники vmagent и node_exporter, заранее разместите токен в указанном файле и выполните `install.sh ntx /path/to/binaries` либо `install.sh oracle /path/to/binaries`. Структура каталога: `vmagent-prod` и `pkg/usr/bin/prometheus-node-exporter`. Во время миграции installer может скопировать ключ из ранее установленного Alloy. Перед установкой проверяйте целостность и подлинность загрузок.
 
 Обновление после установки вручную: проверять обновления обоих бинарников отдельно. Дашборд: https://loyalalbacore1043.grafana.net/d/topvpn-servers/topvpn- .
+
+График CPU: доля суммы скоростей не-idle состояний от суммы скоростей всех состояний CPU (guest и guest_nice исключены, поскольку они уже включены в user/nice). Окно 30 минут; тестовые узлы с суффиксом `-test` исключены. Это устраняет искусственное завышение при неполном наборе точек после миграции. Значения являются усреднением за доступный интервал, не мгновенным замером. Формула:
+
+```promql
+100 * sum by (node) (rate(node_cpu_seconds_total{project="topvpn",node!~".*-test",mode!~"idle|guest|guest_nice"}[30m])) / sum by (node) (rate(node_cpu_seconds_total{project="topvpn",node!~".*-test",mode!~"guest|guest_nice"}[30m]))
+```
