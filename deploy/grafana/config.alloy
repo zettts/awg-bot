@@ -1,0 +1,49 @@
+// TopVPN server metrics for Grafana Cloud.
+// Deploy the same file to each Linux server; set TOPVPN_NODE to `ntx` or `oracle`.
+// Keep Grafana credentials in root-owned files on the server, never in this file.
+
+prometheus.exporter.unix "host" {
+  // Keep only the collectors needed for CPU, load, RAM/swap and network traffic.
+  set_collectors = ["cpu", "loadavg", "meminfo", "netdev"]
+}
+
+discovery.relabel "host" {
+  targets = prometheus.exporter.unix.host.targets
+
+  rule {
+    target_label = "project"
+    replacement  = sys.env("TOPVPN_PROJECT")
+  }
+
+  rule {
+    target_label = "environment"
+    replacement  = sys.env("TOPVPN_ENVIRONMENT")
+  }
+
+  rule {
+    target_label = "node"
+    replacement  = sys.env("TOPVPN_NODE")
+  }
+
+  rule {
+    target_label = "service"
+    replacement  = "host"
+  }
+}
+
+prometheus.scrape "host" {
+  targets         = discovery.relabel.host.output
+  scrape_interval = "10m"
+  forward_to      = [prometheus.remote_write.grafana_cloud.receiver]
+}
+
+prometheus.remote_write "grafana_cloud" {
+  endpoint {
+    url = "https://prometheus-prod-72-prod-eu-west-4.grafana.net/api/prom/push"
+
+    basic_auth {
+      username     = "3775066"
+      password_file = "/etc/alloy/grafana-cloud-api-key"
+    }
+  }
+}
